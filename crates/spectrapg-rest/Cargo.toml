@@ -1,0 +1,20 @@
+[package]
+name = "spectrapg-rest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PostgREST-compatible automated HTTP/JSON CRUD & RPC compiler directly atop spectrapg-pool and spectrapg-catalog"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+spectrapg-catalog.workspace = true
+spectrapg-pool.workspace = true
+spectrapg-protocol.workspace = true
+thiserror.workspace = true
