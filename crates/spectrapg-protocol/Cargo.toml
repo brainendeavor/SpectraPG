@@ -1,0 +1,16 @@
+[package]
+name = "spectrapg-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-copy PostgreSQL v3.0 wire protocol framing, Extended Protocol rewriters, and parameter/DataRow decoders"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true

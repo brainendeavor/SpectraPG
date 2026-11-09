@@ -1,0 +1,56 @@
+# SpectraPG — Standalone-First PGv3 Wire Pooler, Observability Tap & PostgREST Engine
+# Can also be configured 100% via CLI flags (`spectrapg --upstream ... --listen ...`)
+# or environment variables (`SPECTRA_PG__UPSTREAM__URL=...`).
+
+[server]
+# PGv3 Wire Protocol frontend listen address (100% PgBouncer drop-in compatible)
+listen_addr = "0.0.0.0:6432"
+# Built-in Admin UI, Telemetry API, and Prometheus /metrics endpoint
+admin_addr = "0.0.0.0:6433"
+# Optional PostgREST-compatible HTTP/JSON CRUD & RPC endpoint
+rest_addr = "0.0.0.0:3000"
+enable_rest = true
+
+[upstream]
+# Target PostgreSQL connection URL
+url = "postgresql://postgres:postgres@127.0.0.1:5432/postgres"
+# Physical backend connections maintained in the transaction pool
+pool_size = 20
+min_idle = 2
+connect_timeout_ms = 5000
+idle_timeout_secs = 300
+
+[pool]
+# Pooling mode: "transaction" (default, multiplexes on ReadyForQuery 'I') or "session"
+mode = "transaction"
+# Enable Global Prepared Statement Remapping (SPECTRA_P_<hash>) across all clients & backends
+global_statement_cache = true
+max_cached_statements_per_backend = 512
+# Virtual admin database names that route to the built-in PgBouncer-compatible console
+admin_databases = ["spectrapg", "pgbouncer"]
+
+[observability]
+# Capacity of the lock-free recent query & telemetry ring buffer
+ring_buffer_capacity = 4096
+# Standalone N+1 query burst detector threshold (executions of same statement hash in one tx/burst)
+n_plus_one_threshold = 5
+# Burst window in milliseconds for non-transactional N+1 detection
+burst_window_ms = 50
+# Slow query threshold in milliseconds
+slow_query_ms = 100
+# Idle-in-transaction warning threshold in milliseconds
+idle_in_tx_warn_ms = 250
+# Column payload bloat warning threshold in bytes
+bloat_column_warn_bytes = 65536
+# Optional URL of SpectraGQL Admin API for progressive ecosystem correlation (leave empty for standalone)
+gateway_admin_url = ""
+
+[rest]
+# Default schema exposed by the PostgREST HTTP interface
+db_schema = "public"
+# Maximum rows returned per GET request when no limit is specified
+max_rows = 1000
+# Optional default PostgreSQL role set via SET LOCAL role for anonymous requests
+anon_role = ""
+# Optional JWT secret for verifying Bearer tokens (when empty, decodes claims without HMAC enforcement for local/gateway-trusted mode)
+jwt_secret = ""
