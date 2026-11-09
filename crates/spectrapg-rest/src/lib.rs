@@ -31,9 +31,13 @@ impl Default for RestConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectItem {
     Wildcard,
-    Column(String),
+    Column {
+        name: String,
+        alias: Option<String>,
+    },
     EmbeddedRelation {
         relation_name: String,
+        alias: Option<String>,
         columns: Vec<String>,
     },
 }
@@ -186,7 +190,12 @@ fn parse_single_select_item(token: &str) -> Option<SelectItem> {
     }
     if let Some(open) = token.find('(') {
         if token.ends_with(')') {
-            let rel_name = token[..open].trim().to_string();
+            let head = token[..open].trim();
+            let (alias, rel_name) = if let Some((a, r)) = head.split_once(':') {
+                (Some(a.trim().to_string()), r.trim().to_string())
+            } else {
+                (None, head.to_string())
+            };
             let inner = &token[open + 1..token.len() - 1];
             let cols: Vec<String> = inner
                 .split(',')
@@ -195,6 +204,7 @@ fn parse_single_select_item(token: &str) -> Option<SelectItem> {
                 .collect();
             return Some(SelectItem::EmbeddedRelation {
                 relation_name: rel_name,
+                alias,
                 columns: if cols.is_empty() {
                     vec!["*".to_string()]
                 } else {
@@ -203,7 +213,16 @@ fn parse_single_select_item(token: &str) -> Option<SelectItem> {
             });
         }
     }
-    Some(SelectItem::Column(token.to_string()))
+    if let Some((alias, col)) = token.split_once(':') {
+        return Some(SelectItem::Column {
+            name: col.trim().to_string(),
+            alias: Some(alias.trim().to_string()),
+        });
+    }
+    Some(SelectItem::Column {
+        name: token.to_string(),
+        alias: None,
+    })
 }
 
 fn parse_filter_op(val: &str) -> Option<FilterOp> {
@@ -256,12 +275,17 @@ pub fn compile_get_sql(
                     select_exprs.push("_base.*".to_string());
                 }
             }
-            SelectItem::Column(col) => {
+            SelectItem::Column { name: col, alias } => {
                 validate_column_if_known(catalog, table_name, col)?;
-                select_exprs.push(format!("_base.{}", quote_ident(col)));
+                if let Some(a) = alias {
+                    select_exprs.push(format!("_base.{} AS {}", quote_ident(col), quote_ident(a)));
+                } else {
+                    select_exprs.push(format!("_base.{}", quote_ident(col)));
+                }
             }
             SelectItem::EmbeddedRelation {
                 relation_name,
+                alias,
                 columns,
             } => {
                 let join = catalog
@@ -284,6 +308,7 @@ pub fn compile_get_sql(
                         .join(", ")
                 };
 
+                let out_alias = alias.as_deref().unwrap_or(relation_name.as_str());
                 match join.cardinality {
                     JoinCardinality::ManyToOne => {
                         select_exprs.push(format!(
@@ -294,7 +319,7 @@ pub fn compile_get_sql(
                             quote_ident(&join.child_table),
                             quote_ident(&join.child_column),
                             quote_ident(&join.parent_column),
-                            quote_ident(relation_name)
+                            quote_ident(out_alias)
                         ));
                     }
                     JoinCardinality::OneToMany => {
@@ -306,7 +331,7 @@ pub fn compile_get_sql(
                             quote_ident(&join.child_table),
                             quote_ident(&join.child_column),
                             quote_ident(&join.parent_column),
-                            quote_ident(relation_name)
+                            quote_ident(out_alias)
                         ));
                     }
                 }
@@ -797,11 +822,35 @@ pub async fn handle_rest_request(
 
     match pool.execute_direct_sql(&rls_refs, &sql).await {
         Ok(rows) => {
+            if prefer_header.contains("return=minimal") {
+                return Ok(json_response(StatusCode::NO_CONTENT, Vec::new()));
+            }
             let json_str = rows
                 .first()
                 .and_then(|r| r.first())
                 .and_then(|c| c.clone())
                 .unwrap_or_else(|| "[]".to_string());
+
+            let accept_header = headers
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if accept_header.contains("application/vnd.pgrst.object+json") {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&json_str) {
+                    if arr.len() == 1 {
+                        return Ok(json_response(
+                            StatusCode::OK,
+                            serde_json::to_vec(&arr[0]).unwrap_or_default(),
+                        ));
+                    } else {
+                        return Ok(error_json_response(
+                            StatusCode::NOT_ACCEPTABLE,
+                            "JSON object requested, multiple (or no) rows returned",
+                        ));
+                    }
+                }
+            }
+
             let status = if method == Method::POST && !path.starts_with("rpc/") {
                 StatusCode::CREATED
             } else {
@@ -1133,5 +1182,85 @@ mod tests {
         let openapi = generate_openapi_spec(&cat);
         assert!(openapi["paths"]["/orders"]["get"].is_object());
         assert!(openapi["paths"]["/users"]["post"].is_object());
+    }
+
+    #[test]
+    fn test_postgrest_column_and_relation_aliasing_and_rpc() {
+        let cat = test_catalog();
+        let q = parse_postgrest_query("select=order_id:id,customer:users(*)&id=in.(1,2,3)");
+        let sql = compile_get_sql(&cat, "public", "orders", &q, 100).unwrap();
+        assert!(sql.contains("_base.\"id\" AS \"order_id\""));
+        assert!(sql.contains("SELECT * FROM \"public\".\"users\" WHERE \"users\".\"id\" = _base.\"user_id\" LIMIT 1) _rel) AS \"customer\""));
+        assert!(sql.contains("_base.\"id\" IN (1, 2, 3)"));
+
+        // PATCH & DELETE compilation
+        let patch_sql = compile_patch_sql(
+            &cat,
+            "public",
+            "orders",
+            &q.filters,
+            &json!({ "total_cents": 12500 }),
+        )
+        .unwrap();
+        assert!(patch_sql.contains("UPDATE \"public\".\"orders\" SET \"total_cents\" = 12500 WHERE \"orders\".\"id\" IN (1, 2, 3)"));
+
+        let del_sql = compile_delete_sql(&cat, "public", "orders", &q.filters).unwrap();
+        assert!(del_sql.contains("DELETE FROM \"public\".\"orders\" WHERE \"orders\".\"id\" IN (1, 2, 3) RETURNING *"));
+
+        // RPC compilation
+        let rpc_sql = compile_rpc_sql(
+            &cat,
+            "public",
+            "calculate_tax",
+            &json!({ "order_id": 42, "rate": 0.0825 }),
+        )
+        .unwrap();
+        assert!(rpc_sql.contains("FROM \"public\".\"calculate_tax\"("));
+        assert!(rpc_sql.contains("\"order_id\" := 42"));
+    }
+
+    #[test]
+    fn test_jwt_hs256_rls_claim_extraction() {
+        // Construct a signed HS256 JWT with secret "test-secret-key"
+        let header_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"sub":"u-99","role":"authenticated_user"}"#);
+        let signing_input = format!("{}.{}", header_b64, payload_b64);
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"test-secret-key");
+        let sig = ring::hmac::sign(&key, signing_input.as_bytes());
+        let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.as_ref());
+        let jwt = format!("{}.{}", signing_input, sig_b64);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {}", jwt).parse().unwrap(),
+        );
+        headers.insert("x-spectra-user-id", "u-99".parse().unwrap());
+
+        let cfg = RestConfig {
+            db_schema: "public".to_string(),
+            max_rows: 1000,
+            anon_role: "web_anon".to_string(),
+            jwt_secret: "test-secret-key".to_string(),
+        };
+
+        let settings = extract_rls_local_settings(&headers, &cfg);
+        assert!(settings.contains(&("role".to_string(), "authenticated_user".to_string())));
+        assert!(settings.contains(&(
+            "request.spectra.user_id".to_string(),
+            "u-99".to_string()
+        )));
+        assert!(settings.iter().any(|(k, _)| k == "request.jwt.claims"));
+
+        // Invalid signature with wrong secret should reject JWT claims and fall back to anon_role
+        let bad_cfg = RestConfig {
+            jwt_secret: "wrong-secret".to_string(),
+            ..cfg
+        };
+        let fallback_settings = extract_rls_local_settings(&headers, &bad_cfg);
+        assert!(fallback_settings.contains(&("role".to_string(), "web_anon".to_string())));
+        assert!(!fallback_settings.iter().any(|(k, _)| k == "request.jwt.claims"));
     }
 }

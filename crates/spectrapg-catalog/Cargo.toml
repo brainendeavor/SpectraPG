@@ -8,6 +8,7 @@ description = "Live PostgreSQL pg_catalog introspection, OID type dictionary, an
 [dependencies]
 anyhow.workspace = true
 arc-swap.workspace = true
+futures-util.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true

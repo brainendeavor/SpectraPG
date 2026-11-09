@@ -44,31 +44,7 @@ async fn main() -> Result<()> {
     let pool = Arc::new(TransactionPool::new(pool_cfg.clone(), observe.clone()));
 
     // Attempt initial non-blocking catalog introspection + LISTEN/NOTIFY watcher if upstream is reachable
-    {
-        let upstream_url = cfg.upstream.url.clone();
-        let default_schema = cfg.rest.db_schema.clone();
-        let cat_clone = catalog.clone();
-        tokio::spawn(async move {
-            if let Ok((client, conn)) =
-                tokio_postgres::connect(&upstream_url, tokio_postgres::NoTls).await
-            {
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                if let Err(e) = cat_clone
-                    .reload_from_postgres(&client, &default_schema)
-                    .await
-                {
-                    log::warn!("Initial pg_catalog introspection warning: {}", e);
-                } else {
-                    log::info!(
-                        "Loaded live pg_catalog schema snapshot for schema '{}'",
-                        default_schema
-                    );
-                }
-            }
-        });
-    }
+    catalog.spawn_schema_reload_watcher(cfg.upstream.url.clone(), cfg.rest.db_schema.clone());
 
     let wire_listener = TcpListener::bind(&cfg.server.listen_addr)
         .await

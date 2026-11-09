@@ -231,6 +231,8 @@ impl CatalogSnapshot {
 
 /// PostgreSQL `LISTEN/NOTIFY` channel watched by `SpectraPG` for live schema cache reloads.
 pub const SCHEMA_RELOAD_CHANNEL: &str = "spectrapg_schema_reload";
+/// PostgREST-compatible `LISTEN/NOTIFY` channel (`NOTIFY pgrst, 'reload schema'`).
+pub const PGRST_RELOAD_CHANNEL: &str = "pgrst";
 
 /// Thread-safe, hot-reloadable catalog holder backed by `ArcSwap`.
 #[derive(Clone)]
@@ -260,9 +262,59 @@ impl CatalogCache {
         self.inner.store(Arc::new(next));
     }
 
-    /// Returns true if a PostgreSQL `NotificationResponse` channel matches `spectrapg_schema_reload`.
+    /// Returns true if a PostgreSQL `NotificationResponse` channel matches `spectrapg_schema_reload` or `pgrst`.
     pub fn is_reload_notification(channel: &str) -> bool {
         channel.eq_ignore_ascii_case(SCHEMA_RELOAD_CHANNEL)
+            || channel.eq_ignore_ascii_case(PGRST_RELOAD_CHANNEL)
+    }
+
+    /// Spawns a background task that connects to `upstream_url`, performs initial `pg_catalog`
+    /// introspection, executes `LISTEN spectrapg_schema_reload; LISTEN pgrst;`, and hot-reloads
+    /// the `CatalogCache` whenever a schema reload notification arrives.
+    pub fn spawn_schema_reload_watcher(&self, upstream_url: String, default_schema: String) {
+        let cache = self.clone();
+        tokio::spawn(async move {
+            let Ok((client, mut conn)) =
+                tokio_postgres::connect(&upstream_url, tokio_postgres::NoTls).await
+            else {
+                return;
+            };
+
+            let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            tokio::spawn(async move {
+                use futures_util::future::poll_fn;
+                while let Some(Ok(msg)) = poll_fn(|cx| conn.poll_message(cx)).await {
+                    if let tokio_postgres::AsyncMessage::Notification(n) = msg {
+                        let _ = notify_tx.send(n.channel().to_string());
+                    }
+                }
+            });
+
+            if let Err(e) = cache.reload_from_postgres(&client, &default_schema).await {
+                log::warn!("Initial pg_catalog introspection warning: {}", e);
+            } else {
+                log::info!(
+                    "Loaded live pg_catalog schema snapshot for schema '{}'",
+                    default_schema
+                );
+            }
+
+            let _ = client
+                .batch_execute("LISTEN spectrapg_schema_reload; LISTEN pgrst;")
+                .await;
+
+            while let Some(channel) = notify_rx.recv().await {
+                if Self::is_reload_notification(&channel) {
+                    log::info!(
+                        "Received NOTIFY on '{}' — hot-reloading pg_catalog snapshot",
+                        channel
+                    );
+                    if let Err(e) = cache.reload_from_postgres(&client, &default_schema).await {
+                        log::warn!("Hot-reload pg_catalog failed: {}", e);
+                    }
+                }
+            }
+        });
     }
 
     /// Introspects a live PostgreSQL database via `tokio_postgres::Client` and atomically swaps
@@ -564,5 +616,15 @@ mod tests {
         assert_eq!(o2m.parent_column, "id");
         assert_eq!(o2m.child_table, "orders");
         assert_eq!(o2m.child_column, "user_id");
+
+        // OID lookup for RowDescription correlation
+        assert_eq!(snap.get_table_by_oid(16384).unwrap().name, "users");
+        assert_eq!(snap.get_table_by_oid(16385).unwrap().name, "orders");
+        assert!(snap.get_table_by_oid(99999).is_none());
+
+        // LISTEN/NOTIFY reload channel matching
+        assert!(CatalogCache::is_reload_notification("spectrapg_schema_reload"));
+        assert!(CatalogCache::is_reload_notification("pgrst"));
+        assert!(!CatalogCache::is_reload_notification("other_channel"));
     }
 }
