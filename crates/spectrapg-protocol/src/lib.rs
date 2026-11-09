@@ -1,20 +1,22 @@
+pub mod auth;
 pub mod decoder;
 pub mod frame;
 pub mod hash;
 
+pub use auth::{ScramSha256Client, compute_pg_md5_password, encode_password_message};
 pub use decoder::{
     DecodedValue, OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4,
     OID_INT8, OID_JSON, OID_JSONB, OID_TEXT, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_UUID, OID_VARCHAR,
     decode_bind_params, decode_wire_value, reconstruct_sql_with_params, resolve_format_code,
 };
 pub use frame::{
-    BackendMessage, CANCEL_REQUEST_CODE, FieldDescription, FrontendMessage, GSSENC_REQUEST_CODE,
-    PG_PROTOCOL_V3, PgWireError, ProtocolError, SSL_REQUEST_CODE, StartupPacket, TxState,
-    WireFrame, encode_auth_ok, encode_backend_key_data, encode_bind_complete, encode_close_complete,
-    encode_close_frame, encode_command_complete, encode_describe_frame, encode_error_response,
-    encode_no_data, encode_parameter_status, encode_parse_complete, encode_parse_frame,
-    encode_ready_for_query, encode_simple_query_frame, encode_ssl_rejection, encode_sync_frame,
-    encode_text_result_set, rewrite_bind_frame_stmt,
+    BackendFrame, BackendMessage, CANCEL_REQUEST_CODE, FieldDescription, FrontendFrame,
+    FrontendMessage, GSSENC_REQUEST_CODE, PG_PROTOCOL_V3, PgWireError, ProtocolError,
+    SSL_REQUEST_CODE, StartupPacket, TxState, WireFrame, encode_auth_ok, encode_backend_key_data,
+    encode_bind_complete, encode_close_complete, encode_close_frame, encode_command_complete,
+    encode_describe_frame, encode_error_response, encode_no_data, encode_parameter_status,
+    encode_parse_complete, encode_parse_frame, encode_ready_for_query, encode_simple_query_frame,
+    encode_ssl_rejection, encode_sync_frame, encode_text_result_set, rewrite_bind_frame_stmt,
 };
 pub use hash::{
     SessionCommand, classify_sql_command, compute_statement_hash, extract_optional_trace_tags,
@@ -179,5 +181,30 @@ mod tests {
             classify_sql_command("show pools;"),
             Some(SessionCommand::AdminCommand("SHOW POOLS".to_string()))
         );
+    }
+
+    #[test]
+    fn test_pg_md5_and_scram_sha256_handshake() {
+        // PostgreSQL official MD5 test vector: user="postgres", password="password", salt=[1,2,3,4]
+        let md5_hash = compute_pg_md5_password("postgres", "password", &[1, 2, 3, 4]);
+        assert!(md5_hash.starts_with("md5"));
+        assert_eq!(md5_hash.len(), 35);
+
+        // SCRAM-SHA-256 RFC 5802 / PostgreSQL SASL test vector
+        let mut scram = ScramSha256Client::with_nonce("pencil", "rOprNGfwEbeRWgbNEkqO");
+        assert_eq!(
+            scram.client_first_message(),
+            "n,,n=,r=rOprNGfwEbeRWgbNEkqO"
+        );
+        let init_frame = scram.encode_sasl_initial_response();
+        assert_eq!(init_frame[0], b'p');
+
+        let server_first = b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        let final_frame = scram
+            .process_server_first(server_first)
+            .expect("valid SCRAM server-first");
+        assert_eq!(final_frame[0], b'p');
+        let final_body = std::str::from_utf8(&final_frame[5..]).unwrap();
+        assert!(final_body.starts_with("c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p="));
     }
 }

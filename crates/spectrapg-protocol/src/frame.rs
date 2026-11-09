@@ -114,6 +114,16 @@ impl StartupPacket {
         payload[0..4].copy_from_slice(&total_len.to_be_bytes());
         payload.freeze()
     }
+
+    /// Builds a 16-byte PGv3 `CancelRequest` packet (`80877102`).
+    pub fn encode_cancel_request(process_id: i32, secret_key: i32) -> Bytes {
+        let mut buf = BytesMut::with_capacity(16);
+        buf.put_i32(16);
+        buf.put_i32(CANCEL_REQUEST_CODE);
+        buf.put_i32(process_id);
+        buf.put_i32(secret_key);
+        buf.freeze()
+    }
 }
 
 /// Zero-copy representation of a standard tagged PGv3 wire frame (Frontend or Backend).
@@ -124,6 +134,9 @@ pub struct WireFrame {
     /// Complete wire frame including the 5-byte header (`[tag][len][body]`), enabling zero-copy forwarding.
     pub raw: Bytes,
 }
+
+pub type FrontendFrame = WireFrame;
+pub type BackendFrame = WireFrame;
 
 impl WireFrame {
     /// Attempts to slice the next complete `WireFrame` from `buf` in O(1) time.
