@@ -5,12 +5,13 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use spectrapg_observe::{ObservabilityEngine, WireTapEvent};
 use spectrapg_protocol::{
-    BackendMessage, FieldDescription, FrontendMessage, PgWireError, SessionCommand, StartupPacket,
-    TxState, WireFrame, classify_sql_command, compute_statement_hash, encode_auth_ok,
-    encode_backend_key_data, encode_close_complete, encode_command_complete, encode_describe_frame,
+    BackendMessage, FieldDescription, FrontendMessage, PgWireError, ScramSha256Client,
+    SessionCommand, StartupPacket, TxState, WireFrame, classify_sql_command,
+    compute_pg_md5_password, compute_statement_hash, encode_auth_ok, encode_backend_key_data,
+    encode_close_complete, encode_close_frame, encode_command_complete, encode_describe_frame,
     encode_error_response, encode_parameter_status, encode_parse_complete, encode_parse_frame,
-    encode_ready_for_query, encode_simple_query_frame, encode_ssl_rejection, encode_sync_frame,
-    encode_text_result_set, rewrite_bind_frame_stmt,
+    encode_password_message, encode_ready_for_query, encode_simple_query_frame,
+    encode_ssl_rejection, encode_sync_frame, encode_text_result_set, rewrite_bind_frame_stmt,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
@@ -28,6 +29,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncWireStream for T {}
 pub type BackendStreamFuture = Pin<Box<dyn std::future::Future<Output = Result<Box<dyn AsyncWireStream>>> + Send>>;
 pub type BackendConnector = Arc<dyn Fn() -> BackendStreamFuture + Send + Sync>;
 
+/// Pooling granularity mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PoolMode {
+    Transaction,
+    Session,
+}
+
 /// Configuration for the `SpectraPG` transaction pooler.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolConfig {
@@ -36,6 +45,7 @@ pub struct PoolConfig {
     pub upstream_password: Option<String>,
     pub upstream_database: String,
     pub pool_size: usize,
+    pub pool_mode: PoolMode,
     pub global_statement_cache: bool,
     pub max_cached_statements_per_backend: usize,
     pub admin_databases: Vec<String>,
@@ -49,6 +59,7 @@ impl Default for PoolConfig {
             upstream_password: None,
             upstream_database: "postgres".to_string(),
             pool_size: 20,
+            pool_mode: PoolMode::Transaction,
             global_statement_cache: true,
             max_cached_statements_per_backend: 512,
             admin_databases: vec!["spectrapg".to_string(), "pgbouncer".to_string()],
@@ -121,6 +132,7 @@ pub struct BackendConn {
     pub secret_key: i32,
     pub server_params: HashMap<String, String>,
     pub prepared_statements: HashSet<String>,
+    pub prepared_lru: VecDeque<String>,
     pub applied_session_vars: HashMap<String, String>,
     pub tx_state: TxState,
 }
@@ -151,6 +163,7 @@ impl BackendConn {
         let mut server_params = HashMap::new();
         let mut process_id = 0;
         let mut secret_key = 0;
+        let mut scram_client: Option<ScramSha256Client> = None;
         let tx_state;
 
         loop {
@@ -159,12 +172,39 @@ impl BackendConn {
                     BackendMessage::AuthenticationOk => {}
                     BackendMessage::AuthenticationCleartextPassword => {
                         let pwd = cfg.upstream_password.as_deref().unwrap_or("");
-                        let mut pbuf = BytesMut::with_capacity(5 + pwd.len() + 1);
-                        pbuf.put_u8(b'p');
-                        pbuf.put_u32((4 + pwd.len() + 1) as u32);
-                        pbuf.put_slice(pwd.as_bytes());
-                        pbuf.put_u8(0);
-                        stream.write_all(&pbuf).await?;
+                        let pframe = encode_password_message(pwd);
+                        stream.write_all(&pframe).await?;
+                    }
+                    BackendMessage::AuthenticationMd5Password { salt } => {
+                        let pwd = cfg.upstream_password.as_deref().unwrap_or("");
+                        let md5_resp = compute_pg_md5_password(&cfg.upstream_user, pwd, &salt);
+                        let pframe = encode_password_message(&md5_resp);
+                        stream.write_all(&pframe).await?;
+                    }
+                    BackendMessage::AuthenticationSasl { mechanisms } => {
+                        if !mechanisms.iter().any(|m| m == "SCRAM-SHA-256") {
+                            return Err(anyhow!(
+                                "Upstream PostgreSQL requested unsupported SASL mechanisms: {:?}",
+                                mechanisms
+                            ));
+                        }
+                        let pwd = cfg.upstream_password.as_deref().unwrap_or("");
+                        let scram = ScramSha256Client::new(pwd);
+                        let init_frame = scram.encode_sasl_initial_response();
+                        scram_client = Some(scram);
+                        stream.write_all(&init_frame).await?;
+                    }
+                    BackendMessage::AuthenticationSaslContinue { data } => {
+                        let scram = scram_client.as_mut().ok_or_else(|| {
+                            anyhow!("Received unexpected AuthenticationSASLContinue")
+                        })?;
+                        let final_frame = scram.process_server_first(&data)?;
+                        stream.write_all(&final_frame).await?;
+                    }
+                    BackendMessage::AuthenticationSaslFinal { data } => {
+                        if let Some(ref scram) = scram_client {
+                            scram.verify_server_final(&data)?;
+                        }
                     }
                     BackendMessage::ParameterStatus { name, value } => {
                         server_params.insert(name, value);
@@ -186,6 +226,7 @@ impl BackendConn {
                             secret_key,
                             server_params,
                             prepared_statements: HashSet::new(),
+                            prepared_lru: VecDeque::new(),
                             applied_session_vars: HashMap::new(),
                             tx_state,
                         });
@@ -247,6 +288,25 @@ impl BackendConn {
             let _ = self.read_until_ready().await?;
         }
         Ok(())
+    }
+
+    /// Registers a global statement name (`SPECTRA_P_<hash>`) on this backend connection.
+    /// If the backend exceeds `max_cap`, evicts the oldest prepared statement and returns
+    /// a `Close('S', evicted)` wire frame to pipeline ahead of the new `Parse`.
+    pub fn record_prepared_statement(&mut self, global_name: String, max_cap: usize) -> Option<Bytes> {
+        let cap = max_cap.max(1);
+        let mut close_frame = None;
+        if !self.prepared_statements.contains(&global_name) {
+            if self.prepared_statements.len() >= cap {
+                if let Some(evicted) = self.prepared_lru.pop_front() {
+                    self.prepared_statements.remove(&evicted);
+                    close_frame = Some(encode_close_frame(b'S', &evicted));
+                }
+            }
+            self.prepared_statements.insert(global_name.clone());
+            self.prepared_lru.push_back(global_name);
+        }
+        close_frame
     }
 }
 
@@ -561,11 +621,7 @@ impl TransactionPool {
                         process_id,
                         secret_key,
                     } => {
-                        log::info!(
-                            "Received CancelRequest for pid={} secret={}",
-                            process_id,
-                            secret_key
-                        );
+                        self.route_cancel_request(process_id, secret_key).await;
                         return Ok(());
                     }
                     StartupPacket::StartupMessage { params, .. } => {
@@ -683,6 +739,8 @@ impl TransactionPool {
         let mut pending_backend_bytes = BytesMut::new();
         // Number of synthetic `ParseComplete ('1')` frames we injected behind-the-scenes that must be stripped
         let mut injected_parse_completes: usize = 0;
+        // Number of synthetic `CloseComplete ('3')` frames from LRU statement eviction that must be stripped
+        let mut injected_close_completes: usize = 0;
         // Pending observability metadata for the active query in flight
         let mut pending_tap_meta: Option<(
             CachedStatementDef,
@@ -832,19 +890,23 @@ impl TransactionPool {
                             timestamp_ms: Utc::now().timestamp_millis().max(0) as u64,
                         });
 
-                        if tx_state == TxState::Idle {
+                        if tx_state == TxState::Idle
+                            && self.config.pool_mode == PoolMode::Transaction
+                        {
                             current_tx_id = None;
                             last_ready_in_tx_instant = None;
                             if let Some((b, p)) = pinned_backend.take() {
                                 self.checkin_backend(b, p).await;
                             }
                         } else {
-                            if current_tx_id.is_none() {
+                            if current_tx_id.is_none() && tx_state != TxState::Idle {
                                 current_tx_id =
                                     Some(self.next_tx_id.fetch_add(1, Ordering::Relaxed));
                                 self.total_transactions.fetch_add(1, Ordering::Relaxed);
                             }
-                            last_ready_in_tx_instant = Some(Instant::now());
+                            if tx_state != TxState::Idle {
+                                last_ready_in_tx_instant = Some(Instant::now());
+                            }
                         }
                     }
 
@@ -893,10 +955,16 @@ impl TransactionPool {
                         }
 
                         if !backend.prepared_statements.contains(&global_name) {
+                            if let Some(evict_close) = backend.record_prepared_statement(
+                                global_name.clone(),
+                                self.config.max_cached_statements_per_backend,
+                            ) {
+                                pending_backend_bytes.put_slice(&evict_close);
+                                injected_close_completes += 1;
+                            }
                             let rewritten_parse =
                                 encode_parse_frame(&global_name, &query, &param_oids);
                             pending_backend_bytes.put_slice(&rewritten_parse);
-                            backend.prepared_statements.insert(global_name);
                         } else {
                             // Backend already has `global_name` prepared!
                             // Send `ParseComplete ('1')` directly to client ahead of backend response!
@@ -943,13 +1011,19 @@ impl TransactionPool {
                             if !backend.prepared_statements.contains(&def.global_name) {
                                 // This backend connection doesn't have `SPECTRA_P_<hash>` yet!
                                 // Transparently pipeline `Parse(SPECTRA_P_<hash>)` right before `Bind`!
+                                if let Some(evict_close) = backend.record_prepared_statement(
+                                    def.global_name.clone(),
+                                    self.config.max_cached_statements_per_backend,
+                                ) {
+                                    pending_backend_bytes.put_slice(&evict_close);
+                                    injected_close_completes += 1;
+                                }
                                 let auto_parse = encode_parse_frame(
                                     &def.global_name,
                                     &def.sql,
                                     &def.param_oids,
                                 );
                                 pending_backend_bytes.put_slice(&auto_parse);
-                                backend.prepared_statements.insert(def.global_name.clone());
                                 injected_parse_completes += 1;
                                 cache_hit = false;
                             } else {
@@ -1043,6 +1117,10 @@ impl TransactionPool {
                                 injected_parse_completes -= 1;
                                 continue;
                             }
+                            if bf.tag == b'3' && injected_close_completes > 0 {
+                                injected_close_completes -= 1;
+                                continue;
+                            }
                             out_bytes.put_slice(&bf.raw);
 
                             match BackendMessage::parse(bf)? {
@@ -1077,6 +1155,7 @@ impl TransactionPool {
                             }
                         }
                         injected_parse_completes = 0;
+                        injected_close_completes = 0;
 
                         // Update global statement cache if Describe('S') returned ParameterDescription + RowDescription
                         if let (Some(p_raw), Some(r_raw)) = (captured_param_desc, captured_row_desc)
@@ -1134,19 +1213,23 @@ impl TransactionPool {
                             });
                         }
 
-                        if tx_state == TxState::Idle {
+                        if tx_state == TxState::Idle
+                            && self.config.pool_mode == PoolMode::Transaction
+                        {
                             current_tx_id = None;
                             last_ready_in_tx_instant = None;
                             if let Some((b, p)) = pinned_backend.take() {
                                 self.checkin_backend(b, p).await;
                             }
                         } else {
-                            if current_tx_id.is_none() {
+                            if current_tx_id.is_none() && tx_state != TxState::Idle {
                                 current_tx_id =
                                     Some(self.next_tx_id.fetch_add(1, Ordering::Relaxed));
                                 self.total_transactions.fetch_add(1, Ordering::Relaxed);
                             }
-                            last_ready_in_tx_instant = Some(Instant::now());
+                            if tx_state != TxState::Idle {
+                                last_ready_in_tx_instant = Some(Instant::now());
+                            }
                         }
                     }
 
@@ -1162,6 +1245,30 @@ impl TransactionPool {
                     self.checkin_backend(b, p).await;
                 }
                 return Ok(());
+            }
+        }
+    }
+
+    /// Routes a client `CancelRequest (80877102)` to the upstream PostgreSQL backend currently
+    /// executing on behalf of the matching virtual `(process_id, secret_key)`.
+    pub async fn route_cancel_request(&self, virtual_pid: i32, virtual_secret: i32) {
+        let matched = self
+            .clients
+            .read()
+            .values()
+            .find(|c| c.process_id == virtual_pid && c.secret_key == virtual_secret)
+            .cloned();
+
+        if let Some(client_info) = matched {
+            log::info!(
+                "Routing CancelRequest for client #{} (app={}) to upstream {}",
+                client_info.client_id,
+                client_info.application_name,
+                self.config.upstream_addr
+            );
+            if let Ok(mut s) = TcpStream::connect(&self.config.upstream_addr).await {
+                let pkt = StartupPacket::encode_cancel_request(virtual_pid, virtual_secret);
+                let _ = s.write_all(&pkt).await;
             }
         }
     }

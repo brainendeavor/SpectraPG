@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use spectrapg_catalog::CatalogCache;
 use spectrapg_observe::{ObservabilityEngine, ObserveConfig};
-use spectrapg_pool::{PoolConfig, TransactionPool};
+use spectrapg_pool::{PoolConfig, PoolMode, TransactionPool};
 use spectrapg_rest::{RestConfig, handle_rest_request};
 use std::path::Path;
 use std::sync::Arc;
@@ -172,6 +172,11 @@ impl SpectraPgConfig {
     pub fn build_pool_config(&self) -> Result<PoolConfig> {
         let mut pcfg =
             PoolConfig::from_postgres_url(&self.upstream.url, self.upstream.pool_size)?;
+        pcfg.pool_mode = if self.pool.mode.eq_ignore_ascii_case("session") {
+            PoolMode::Session
+        } else {
+            PoolMode::Transaction
+        };
         pcfg.global_statement_cache = self.pool.global_statement_cache;
         pcfg.max_cached_statements_per_backend = self.pool.max_cached_statements_per_backend;
         pcfg.admin_databases = self.pool.admin_databases.clone();
