@@ -271,9 +271,21 @@ impl BackendConn {
         }
     }
 
-    /// Ensures session-level `SET` variables match the client's virtual session map.
+    /// Ensures session-level `SET` variables match the client's virtual session map,
+    /// resetting any leftover session variables from a previous client that are not in `desired`.
     pub async fn sync_session_vars(&mut self, desired: &HashMap<String, String>) -> Result<()> {
         let mut diff_sql = String::new();
+        let stale_keys: Vec<String> = self
+            .applied_session_vars
+            .keys()
+            .filter(|k| !desired.contains_key(*k))
+            .cloned()
+            .collect();
+        for k in stale_keys {
+            let safe_k = k.replace('"', "");
+            diff_sql.push_str(&format!("RESET {};", safe_k));
+            self.applied_session_vars.remove(&k);
+        }
         for (k, v) in desired {
             if self.applied_session_vars.get(k) != Some(v) {
                 let safe_k = k.replace('"', "");
@@ -331,6 +343,7 @@ pub struct ClientSessionInfo {
     pub process_id: i32,
     pub secret_key: i32,
     pub active_backend_id: Option<u64>,
+    pub active_backend_key: Option<(i32, i32)>,
     pub tx_state: TxState,
 }
 
@@ -420,7 +433,10 @@ impl TransactionPool {
         PoolMetricsSnapshot {
             database: self.config.upstream_database.clone(),
             user: self.config.upstream_user.clone(),
-            pool_mode: "transaction".to_string(),
+            pool_mode: match self.config.pool_mode {
+                PoolMode::Transaction => "transaction".to_string(),
+                PoolMode::Session => "session".to_string(),
+            },
             max_pool_size: self.config.pool_size,
             active_clients: self.clients.read().len(),
             waiting_clients: self.waiting_clients.load(Ordering::Relaxed),
@@ -701,6 +717,7 @@ impl TransactionPool {
                 process_id: v_pid,
                 secret_key: v_secret,
                 active_backend_id: None,
+                active_backend_key: None,
                 tx_state: TxState::Idle,
             },
         );
@@ -720,6 +737,19 @@ impl TransactionPool {
 
         self.clients.write().remove(&client_id);
         res
+    }
+
+    fn update_client_backend_state(
+        &self,
+        client_id: u64,
+        backend: Option<&BackendConn>,
+        tx_state: TxState,
+    ) {
+        if let Some(ci) = self.clients.write().get_mut(&client_id) {
+            ci.active_backend_id = backend.map(|b| b.id);
+            ci.active_backend_key = backend.map(|b| (b.process_id, b.secret_key));
+            ci.tx_state = tx_state;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -743,6 +773,8 @@ impl TransactionPool {
         > = HashMap::new();
         // Session-level SET variables tracked across transaction checkouts
         let mut session_vars: HashMap<String, String> = HashMap::new();
+        // Transaction-scoped SET LOCAL variables (cleared automatically when transaction returns to Idle)
+        let mut tx_local_tags: HashMap<String, String> = HashMap::new();
 
         // Currently pinned backend connection (when in an active transaction or batch)
         let mut pinned_backend: Option<(BackendConn, tokio::sync::OwnedSemaphorePermit)> = None;
@@ -755,6 +787,8 @@ impl TransactionPool {
         let mut injected_parse_completes: usize = 0;
         // Number of synthetic `CloseComplete ('3')` frames from LRU statement eviction that must be stripped
         let mut injected_close_completes: usize = 0;
+        // Statement targeted by an in-flight `Describe('S', name)` frame
+        let mut pending_describe_stmt: Option<String> = None;
         // Pending observability metadata for the active query in flight
         let mut pending_tap_meta: Option<(
             CachedStatementDef,
@@ -836,13 +870,14 @@ impl TransactionPool {
 
                         // Track SET LOCAL variables inside the current transaction for observability correlation
                         if let Some(SessionCommand::SetLocal { key, value }) = &cmd_class {
-                            session_vars.insert(key.clone(), value.clone());
+                            tx_local_tags.insert(key.clone(), value.clone());
                         }
 
                         // 3. Forward SimpleQuery to checked-out backend
                         if pinned_backend.is_none() {
                             let (mut b, p) = self.checkout_backend().await?;
                             b.sync_session_vars(&session_vars).await?;
+                            self.update_client_backend_state(client_id, Some(&b), b.tx_state);
                             pinned_backend = Some((b, p));
                         }
 
@@ -903,6 +938,10 @@ impl TransactionPool {
 
                         self.total_queries.fetch_add(1, Ordering::Relaxed);
                         let stmt_hash = compute_statement_hash(&sql, &[]);
+                        let mut combined_tags = session_vars.clone();
+                        for (k, v) in &tx_local_tags {
+                            combined_tags.insert(k.clone(), v.clone());
+                        }
                         self.observe.tap_wire_event(WireTapEvent {
                             client_id,
                             peer_addr: peer_addr.to_string(),
@@ -925,18 +964,26 @@ impl TransactionPool {
                             cache_hit: false,
                             error: maybe_error,
                             timestamp_ms: Utc::now().timestamp_millis().max(0) as u64,
-                            session_tags: session_vars.clone(),
+                            session_tags: combined_tags,
                         });
+
+                        if tx_state == TxState::Idle {
+                            tx_local_tags.clear();
+                        }
 
                         if tx_state == TxState::Idle
                             && self.config.pool_mode == PoolMode::Transaction
                         {
                             current_tx_id = None;
                             last_ready_in_tx_instant = None;
+                            self.update_client_backend_state(client_id, None, TxState::Idle);
                             if let Some((b, p)) = pinned_backend.take() {
                                 self.checkin_backend(b, p).await;
                             }
                         } else {
+                            if let Some((ref b, _)) = pinned_backend {
+                                self.update_client_backend_state(client_id, Some(b), tx_state);
+                            }
                             if current_tx_id.is_none() && tx_state != TxState::Idle {
                                 current_tx_id =
                                     Some(self.next_tx_id.fetch_add(1, Ordering::Relaxed));
@@ -976,6 +1023,7 @@ impl TransactionPool {
                         if pinned_backend.is_none() {
                             let (mut b, p) = self.checkout_backend().await?;
                             b.sync_session_vars(&session_vars).await?;
+                            self.update_client_backend_state(client_id, Some(&b), b.tx_state);
                             pinned_backend = Some((b, p));
                         }
                         let (backend, _) = pinned_backend.as_mut().unwrap();
@@ -983,12 +1031,6 @@ impl TransactionPool {
                         if self.config.global_statement_cache
                             && backend.prepared_statements.contains(&global_name)
                         {
-                            // Backend already has `SPECTRA_P_<hash>` prepared!
-                            // Emit a no-op or let Sync loop synthesize `ParseComplete ('1')`!
-                            // To keep backend & frontend frames 1:1 aligned during pipelining,
-                            // if the backend already has `global_name`, we only skip sending `Parse`
-                            // when we also synthesize `ParseComplete`, OR we can send a lightweight
-                            // Parse only on backends that don't have it yet.
                             self.statement_cache_hits.fetch_add(1, Ordering::Relaxed);
                         }
 
@@ -1022,6 +1064,7 @@ impl TransactionPool {
                                     self.statement_cache_hits.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
+                                pending_describe_stmt = Some(name.clone());
                                 let rewritten = encode_describe_frame(b'S', &def.global_name);
                                 pending_backend_bytes.put_slice(&rewritten);
                                 continue;
@@ -1040,6 +1083,7 @@ impl TransactionPool {
                         if pinned_backend.is_none() {
                             let (mut b, p) = self.checkout_backend().await?;
                             b.sync_session_vars(&session_vars).await?;
+                            self.update_client_backend_state(client_id, Some(&b), b.tx_state);
                             pinned_backend = Some((b, p));
                         }
                         let (backend, _) = pinned_backend.as_mut().unwrap();
@@ -1124,6 +1168,7 @@ impl TransactionPool {
                         if pinned_backend.is_none() {
                             let (mut b, p) = self.checkout_backend().await?;
                             b.sync_session_vars(&session_vars).await?;
+                            self.update_client_backend_state(client_id, Some(&b), b.tx_state);
                             pinned_backend = Some((b, p));
                         }
 
@@ -1198,16 +1243,16 @@ impl TransactionPool {
                         // Update global statement cache if Describe('S') returned ParameterDescription + RowDescription
                         if let (Some(p_raw), Some(r_raw)) = (captured_param_desc, captured_row_desc)
                         {
-                            for def in client_stmts.values_mut() {
-                                if def.param_desc_raw.is_none() {
+                            if let Some(desc_stmt_name) = pending_describe_stmt.take() {
+                                if let Some(def) = client_stmts.get_mut(&desc_stmt_name) {
                                     def.param_desc_raw = Some(p_raw.clone());
                                     def.row_desc_raw = Some(r_raw.clone());
                                     def.row_fields = row_fields.clone();
                                     if let Some(g) =
                                         self.global_statements.write().get_mut(&def.global_name)
                                     {
-                                        g.param_desc_raw = Some(p_raw.clone());
-                                        g.row_desc_raw = Some(r_raw.clone());
+                                        g.param_desc_raw = Some(p_raw);
+                                        g.row_desc_raw = Some(r_raw);
                                         g.row_fields = row_fields.clone();
                                     }
                                 }
@@ -1226,6 +1271,10 @@ impl TransactionPool {
                             } else {
                                 def.row_fields.clone()
                             };
+                            let mut combined_tags = session_vars.clone();
+                            for (k, v) in &tx_local_tags {
+                                combined_tags.insert(k.clone(), v.clone());
+                            }
                             self.observe.tap_wire_event(WireTapEvent {
                                 client_id,
                                 peer_addr: peer_addr.to_string(),
@@ -1248,8 +1297,12 @@ impl TransactionPool {
                                 cache_hit,
                                 error: maybe_error,
                                 timestamp_ms: Utc::now().timestamp_millis().max(0) as u64,
-                                session_tags: session_vars.clone(),
+                                session_tags: combined_tags,
                             });
+                        }
+
+                        if tx_state == TxState::Idle {
+                            tx_local_tags.clear();
                         }
 
                         if tx_state == TxState::Idle
@@ -1257,10 +1310,14 @@ impl TransactionPool {
                         {
                             current_tx_id = None;
                             last_ready_in_tx_instant = None;
+                            self.update_client_backend_state(client_id, None, TxState::Idle);
                             if let Some((b, p)) = pinned_backend.take() {
                                 self.checkin_backend(b, p).await;
                             }
                         } else {
+                            if let Some((ref b, _)) = pinned_backend {
+                                self.update_client_backend_state(client_id, Some(b), tx_state);
+                            }
                             if current_tx_id.is_none() && tx_state != TxState::Idle {
                                 current_tx_id =
                                     Some(self.next_tx_id.fetch_add(1, Ordering::Relaxed));
@@ -1299,15 +1356,18 @@ impl TransactionPool {
             .cloned();
 
         if let Some(client_info) = matched {
-            log::info!(
-                "Routing CancelRequest for client #{} (app={}) to upstream {}",
-                client_info.client_id,
-                client_info.application_name,
-                self.config.upstream_addr
-            );
-            if let Ok(mut s) = TcpStream::connect(&self.config.upstream_addr).await {
-                let pkt = StartupPacket::encode_cancel_request(virtual_pid, virtual_secret);
-                let _ = s.write_all(&pkt).await;
+            if let Some((backend_pid, backend_secret)) = client_info.active_backend_key {
+                log::info!(
+                    "Routing CancelRequest for client #{} (app={}) -> backend pid={} at {}",
+                    client_info.client_id,
+                    client_info.application_name,
+                    backend_pid,
+                    self.config.upstream_addr
+                );
+                if let Ok(mut s) = TcpStream::connect(&self.config.upstream_addr).await {
+                    let pkt = StartupPacket::encode_cancel_request(backend_pid, backend_secret);
+                    let _ = s.write_all(&pkt).await;
+                }
             }
         }
     }
