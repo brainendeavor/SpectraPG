@@ -229,6 +229,9 @@ impl CatalogSnapshot {
     }
 }
 
+/// PostgreSQL `LISTEN/NOTIFY` channel watched by `SpectraPG` for live schema cache reloads.
+pub const SCHEMA_RELOAD_CHANNEL: &str = "spectrapg_schema_reload";
+
 /// Thread-safe, hot-reloadable catalog holder backed by `ArcSwap`.
 #[derive(Clone)]
 pub struct CatalogCache {
@@ -255,6 +258,11 @@ impl CatalogCache {
 
     pub fn store(&self, next: CatalogSnapshot) {
         self.inner.store(Arc::new(next));
+    }
+
+    /// Returns true if a PostgreSQL `NotificationResponse` channel matches `spectrapg_schema_reload`.
+    pub fn is_reload_notification(channel: &str) -> bool {
+        channel.eq_ignore_ascii_case(SCHEMA_RELOAD_CHANNEL)
     }
 
     /// Introspects a live PostgreSQL database via `tokio_postgres::Client` and atomically swaps

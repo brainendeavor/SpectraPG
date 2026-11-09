@@ -12,6 +12,7 @@ bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 spectrapg-catalog.workspace = true

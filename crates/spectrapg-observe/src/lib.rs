@@ -19,6 +19,8 @@ pub struct ObserveConfig {
     pub slow_query_ms: u64,
     pub idle_in_tx_warn_ms: u64,
     pub bloat_column_warn_bytes: usize,
+    #[serde(default)]
+    pub gateway_admin_url: String,
 }
 
 impl Default for ObserveConfig {
@@ -30,6 +32,7 @@ impl Default for ObserveConfig {
             slow_query_ms: 100,
             idle_in_tx_warn_ms: 250,
             bloat_column_warn_bytes: 65_536,
+            gateway_admin_url: String::new(),
         }
     }
 }
@@ -161,6 +164,16 @@ pub struct QueryErrorSnapshot {
     pub error: PgWireError,
 }
 
+/// Shadow `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` candidate generated for slow `SELECT` queries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShadowExplainCandidate {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub statement_hash: String,
+    pub duration_us: u64,
+    pub explain_sql: String,
+}
+
 #[derive(Debug, Clone)]
 struct BurstTrackerEntry {
     window_start_ms: u64,
@@ -177,6 +190,7 @@ struct ObserveState {
     idle_in_tx_alerts: VecDeque<IdleInTxAlert>,
     bloat_alerts: VecDeque<BloatAlert>,
     error_snapshots: VecDeque<QueryErrorSnapshot>,
+    shadow_explain_candidates: VecDeque<ShadowExplainCandidate>,
     burst_trackers: HashMap<(u64, String), BurstTrackerEntry>,
     external_operations: VecDeque<ExternalOperationContext>,
 }
@@ -191,6 +205,7 @@ pub struct DiagnosticsSummary {
     pub idle_in_tx_alerts: Vec<IdleInTxAlert>,
     pub bloat_alerts: Vec<BloatAlert>,
     pub recent_errors: Vec<QueryErrorSnapshot>,
+    pub shadow_explain_candidates: Vec<ShadowExplainCandidate>,
     pub recent_queries: Vec<RecordedQuery>,
 }
 
@@ -220,6 +235,7 @@ impl ObservabilityEngine {
                 idle_in_tx_alerts: VecDeque::with_capacity(256),
                 bloat_alerts: VecDeque::with_capacity(256),
                 error_snapshots: VecDeque::with_capacity(256),
+                shadow_explain_candidates: VecDeque::with_capacity(128),
                 burst_trackers: HashMap::new(),
                 external_operations: VecDeque::with_capacity(512),
             })),
@@ -343,11 +359,29 @@ impl ObservabilityEngine {
             }
         }
 
-        // 6. Standalone N+1 Query Burst Detector
+        // 6. Standalone N+1 Query Burst Detector & Shadow EXPLAIN generator for slow SELECTs
         if !ev.statement_hash.is_empty() && ev.sql.trim_start().len() >= 6 {
             let prefix = &ev.sql.trim_start()[..6];
             if prefix.eq_ignore_ascii_case("SELECT") {
                 self.update_n_plus_one_detector(&mut st, &ev, &decoded_params, &correlation);
+                if is_slow {
+                    let full_select = reconstructed_sql
+                        .clone()
+                        .unwrap_or_else(|| reconstruct_sql_with_params(&ev.sql, &decoded_params));
+                    if st.shadow_explain_candidates.len() >= 128 {
+                        st.shadow_explain_candidates.pop_front();
+                    }
+                    st.shadow_explain_candidates.push_back(ShadowExplainCandidate {
+                        id,
+                        timestamp_ms: ev.timestamp_ms,
+                        statement_hash: ev.statement_hash.clone(),
+                        duration_us: ev.duration_us,
+                        explain_sql: format!(
+                            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {}",
+                            full_select
+                        ),
+                    });
+                }
             }
         }
 
@@ -559,6 +593,7 @@ impl ObservabilityEngine {
             idle_in_tx_alerts: st.idle_in_tx_alerts.iter().cloned().collect(),
             bloat_alerts: st.bloat_alerts.iter().cloned().collect(),
             recent_errors: st.error_snapshots.iter().cloned().collect(),
+            shadow_explain_candidates: st.shadow_explain_candidates.iter().cloned().collect(),
             recent_queries,
         }
     }

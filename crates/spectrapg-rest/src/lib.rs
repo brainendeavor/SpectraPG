@@ -534,7 +534,7 @@ pub fn extract_rls_local_settings(
             .strip_prefix("Bearer ")
             .or_else(|| auth_val.strip_prefix("bearer "))
         {
-            if let Some(claims_json) = decode_jwt_payload(token.trim()) {
+            if let Some(claims_json) = decode_jwt_payload(token.trim(), &cfg.jwt_secret) {
                 if let Ok(val) = serde_json::from_str::<Value>(&claims_json) {
                     if let Some(role) = val.get("role").and_then(|r| r.as_str()) {
                         settings.push(("role".to_string(), role.to_string()));
@@ -953,10 +953,23 @@ fn pg_type_to_openapi(pg_type: &str) -> &'static str {
     }
 }
 
-fn decode_jwt_payload(token: &str) -> Option<String> {
+fn decode_jwt_payload(token: &str, jwt_secret: &str) -> Option<String> {
     let mut parts = token.split('.');
-    let _header = parts.next()?;
+    let header_b64 = parts.next()?;
     let payload_b64 = parts.next()?;
+    let sig_b64 = parts.next();
+
+    if !jwt_secret.is_empty() {
+        let sig_str = sig_b64?;
+        let sig_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(sig_str)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(sig_str))
+            .ok()?;
+        let signing_input = format!("{}.{}", header_b64, payload_b64);
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, jwt_secret.as_bytes());
+        ring::hmac::verify(&key, signing_input.as_bytes(), &sig_bytes).ok()?;
+    }
+
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload_b64)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
