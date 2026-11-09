@@ -290,6 +290,15 @@ impl BackendConn {
         Ok(())
     }
 
+    /// Performs a lightweight PGv3 wire health-check (`SimpleQuery("")` -> `EmptyQueryResponse` + `ReadyForQuery`).
+    pub async fn ping(&mut self) -> Result<()> {
+        let q = encode_simple_query_frame("");
+        self.stream.write_all(&q).await?;
+        let (_, state) = self.read_until_ready().await?;
+        self.tx_state = state;
+        Ok(())
+    }
+
     /// Registers a global statement name (`SPECTRA_P_<hash>`) on this backend connection.
     /// If the backend exceeds `max_cap`, evicts the oldest prepared statement and returns
     /// a `Close('S', evicted)` wire frame to pipeline ahead of the new `Parse`.
@@ -794,8 +803,26 @@ impl TransactionPool {
                             }
                             if matches!(cmd_class, Some(SessionCommand::ResetAll)) {
                                 session_vars.clear();
+                                client_stmts.clear();
+                                client_portals.clear();
                                 let mut resp = BytesMut::new();
-                                resp.put_slice(&encode_command_complete("RESET"));
+                                resp.put_slice(&encode_command_complete("DISCARD ALL"));
+                                resp.put_slice(&encode_ready_for_query(TxState::Idle));
+                                client_stream.write_all(&resp).await?;
+                                continue;
+                            }
+                            if matches!(cmd_class, Some(SessionCommand::DeallocateAll)) {
+                                client_stmts.clear();
+                                let mut resp = BytesMut::new();
+                                resp.put_slice(&encode_command_complete("DEALLOCATE ALL"));
+                                resp.put_slice(&encode_ready_for_query(TxState::Idle));
+                                client_stream.write_all(&resp).await?;
+                                continue;
+                            }
+                            if let Some(SessionCommand::Deallocate(target_stmt)) = &cmd_class {
+                                client_stmts.remove(target_stmt);
+                                let mut resp = BytesMut::new();
+                                resp.put_slice(&encode_command_complete("DEALLOCATE"));
                                 resp.put_slice(&encode_ready_for_query(TxState::Idle));
                                 client_stream.write_all(&resp).await?;
                                 continue;
@@ -1361,6 +1388,51 @@ impl TransactionPool {
                 "SHOW",
                 TxState::Idle,
             ),
+            "SHOW DATABASES" => encode_text_result_set(
+                &[
+                    "name",
+                    "host",
+                    "pool_size",
+                    "current_connections",
+                    "paused",
+                ],
+                &[vec![
+                    snap.database,
+                    self.config.upstream_addr.clone(),
+                    snap.max_pool_size.to_string(),
+                    (snap.active_backends + snap.idle_backends).to_string(),
+                    if snap.paused { "1" } else { "0" }.to_string(),
+                ]],
+                "SHOW",
+                TxState::Idle,
+            ),
+            "SHOW CONFIG" => encode_text_result_set(
+                &["key", "value", "changeable"],
+                &[
+                    vec![
+                        "pool_mode".to_string(),
+                        snap.pool_mode,
+                        "yes".to_string(),
+                    ],
+                    vec![
+                        "default_pool_size".to_string(),
+                        snap.max_pool_size.to_string(),
+                        "yes".to_string(),
+                    ],
+                    vec![
+                        "global_statement_cache".to_string(),
+                        self.config.global_statement_cache.to_string(),
+                        "yes".to_string(),
+                    ],
+                    vec![
+                        "max_cached_statements_per_backend".to_string(),
+                        self.config.max_cached_statements_per_backend.to_string(),
+                        "yes".to_string(),
+                    ],
+                ],
+                "SHOW",
+                TxState::Idle,
+            ),
             "PAUSE" => {
                 self.paused.store(true, Ordering::Relaxed);
                 let mut b = BytesMut::new();
@@ -1439,6 +1511,23 @@ mod tests {
         assert_eq!(
             BackendMessage::fast_ready_for_query(&f4),
             Some(TxState::Idle)
+        );
+
+        // Verify PAUSE / RESUME and SHOW DATABASES / SHOW CONFIG
+        let _ = pool.execute_admin_command("PAUSE");
+        assert!(pool.metrics_snapshot().paused);
+        let _ = pool.execute_admin_command("RESUME");
+        assert!(!pool.metrics_snapshot().paused);
+
+        let show_dbs = pool.execute_admin_command("SHOW DATABASES");
+        let mut db_buf = BytesMut::from(&show_dbs[..]);
+        assert_eq!(WireFrame::try_read(&mut db_buf).unwrap().unwrap().tag, b'T');
+
+        let show_cfg = pool.execute_admin_command("SHOW CONFIG");
+        let mut cfg_buf = BytesMut::from(&show_cfg[..]);
+        assert_eq!(
+            WireFrame::try_read(&mut cfg_buf).unwrap().unwrap().tag,
+            b'T'
         );
     }
 }

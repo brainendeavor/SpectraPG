@@ -321,6 +321,13 @@ async fn test_end_to_end_transaction_pooling_statement_remapping_n1_and_postgres
     let rows2 = client2.query(&stmt2, &[&42i64]).await.unwrap();
     assert_eq!(rows2[0].get::<_, &str>(0), "widget");
 
+    // Client 1 runs `DEALLOCATE ALL` and `SET TimeZone = 'UTC'` (virtual session commands):
+    // SpectraPG intercepts them so Client 2's shared backend statement `SPECTRA_P_*` is NOT destroyed!
+    client1.batch_execute("DEALLOCATE ALL").await.unwrap();
+    client1.batch_execute("SET TimeZone = 'UTC'").await.unwrap();
+    let rows2_after = client2.query(&stmt2, &[&99i64]).await.unwrap();
+    assert_eq!(rows2_after[0].get::<_, &str>(0), "widget");
+
     assert_eq!(
         backend_conns.load(Ordering::SeqCst),
         1,

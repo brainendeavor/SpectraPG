@@ -107,6 +107,8 @@ pub enum SessionCommand {
     SetSession { key: String, value: String },
     SetLocal { key: String, value: String },
     ResetAll,
+    DeallocateAll,
+    Deallocate(String),
     AdminCommand(String),
 }
 
@@ -127,6 +129,24 @@ pub fn classify_sql_command(sql: &str) -> Option<SessionCommand> {
     }
     if upper == "RESET ALL" || upper == "DISCARD ALL" {
         return Some(SessionCommand::ResetAll);
+    }
+    if upper == "DEALLOCATE ALL" || upper == "DEALLOCATE PREPARE ALL" {
+        return Some(SessionCommand::DeallocateAll);
+    }
+    if let Some(rest) = clean
+        .strip_prefix("DEALLOCATE ")
+        .or_else(|| clean.strip_prefix("deallocate "))
+    {
+        let target = rest
+            .trim()
+            .strip_prefix("PREPARE ")
+            .or_else(|| rest.trim().strip_prefix("prepare "))
+            .unwrap_or(rest.trim())
+            .trim_matches('"')
+            .to_string();
+        if !target.is_empty() {
+            return Some(SessionCommand::Deallocate(target));
+        }
     }
 
     if matches!(
