@@ -1,0 +1,32 @@
+[package]
+name = "spectrapg-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SpectraPG standalone PGv3 wire pooler, observability tap, and PostgREST server"
+default-run = "spectrapg"
+
+[[bin]]
+name = "spectrapg"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+config.workspace = true
+env_logger.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+spectrapg-catalog.workspace = true
+spectrapg-observe.workspace = true
+spectrapg-pool.workspace = true
+spectrapg-protocol.workspace = true
+spectrapg-rest.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+toml.workspace = true
