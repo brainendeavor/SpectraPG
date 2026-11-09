@@ -1,0 +1,1337 @@
+use anyhow::{Context, Result, anyhow};
+use bytes::{BufMut, Bytes, BytesMut};
+use chrono::Utc;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use spectrapg_observe::{ObservabilityEngine, WireTapEvent};
+use spectrapg_protocol::{
+    BackendMessage, FieldDescription, FrontendMessage, PgWireError, SessionCommand, StartupPacket,
+    TxState, WireFrame, classify_sql_command, compute_statement_hash, encode_auth_ok,
+    encode_backend_key_data, encode_close_complete, encode_command_complete, encode_describe_frame,
+    encode_error_response, encode_parameter_status, encode_parse_complete, encode_parse_frame,
+    encode_ready_for_query, encode_simple_query_frame, encode_ssl_rejection, encode_sync_frame,
+    encode_text_result_set, rewrite_bind_frame_stmt,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex, Semaphore};
+
+/// Trait alias for any bidirectional async byte stream (e.g. `TcpStream`, TLS stream, or `DuplexStream`).
+pub trait AsyncWireStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncWireStream for T {}
+
+pub type BackendStreamFuture = Pin<Box<dyn std::future::Future<Output = Result<Box<dyn AsyncWireStream>>> + Send>>;
+pub type BackendConnector = Arc<dyn Fn() -> BackendStreamFuture + Send + Sync>;
+
+/// Configuration for the `SpectraPG` transaction pooler.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolConfig {
+    pub upstream_addr: String,
+    pub upstream_user: String,
+    pub upstream_password: Option<String>,
+    pub upstream_database: String,
+    pub pool_size: usize,
+    pub global_statement_cache: bool,
+    pub max_cached_statements_per_backend: usize,
+    pub admin_databases: Vec<String>,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            upstream_addr: "127.0.0.1:5432".to_string(),
+            upstream_user: "postgres".to_string(),
+            upstream_password: None,
+            upstream_database: "postgres".to_string(),
+            pool_size: 20,
+            global_statement_cache: true,
+            max_cached_statements_per_backend: 512,
+            admin_databases: vec!["spectrapg".to_string(), "pgbouncer".to_string()],
+        }
+    }
+}
+
+impl PoolConfig {
+    /// Parses a standard `postgresql://user:pass@host:port/dbname` connection URL into `PoolConfig`.
+    pub fn from_postgres_url(url: &str, pool_size: usize) -> Result<Self> {
+        let rest = url
+            .strip_prefix("postgresql://")
+            .or_else(|| url.strip_prefix("postgres://"))
+            .ok_or_else(|| anyhow!("Database URL must start with postgresql:// or postgres://"))?;
+
+        let (host_and_auth, db_and_query) = rest.split_once('/').unwrap_or((rest, "postgres"));
+        let database = db_and_query
+            .split('?')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("postgres")
+            .to_string();
+
+        let (user, password, host_port) = if let Some((auth, hp)) = host_and_auth.rsplit_once('@') {
+            if let Some((u, p)) = auth.split_once(':') {
+                (u.to_string(), Some(p.to_string()), hp)
+            } else {
+                (auth.to_string(), None, hp)
+            }
+        } else {
+            ("postgres".to_string(), None, host_and_auth)
+        };
+
+        let upstream_addr = if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{}:5432", host_port)
+        };
+
+        Ok(Self {
+            upstream_addr,
+            upstream_user: user,
+            upstream_password: password,
+            upstream_database: database,
+            pool_size: pool_size.max(1),
+            ..Default::default()
+        })
+    }
+}
+
+/// Globally cached prepared statement definition (`SPECTRA_P_<hash>`).
+#[derive(Debug, Clone)]
+pub struct CachedStatementDef {
+    pub global_name: String,
+    pub sql: String,
+    pub param_oids: Vec<u32>,
+    /// Cached raw `ParameterDescription ('t')` frame from Postgres if `Describe('S')` was run.
+    pub param_desc_raw: Option<Bytes>,
+    /// Cached raw `RowDescription ('T')` or `NoData ('n')` frame from Postgres if `Describe('S')` was run.
+    pub row_desc_raw: Option<Bytes>,
+    pub row_fields: Vec<FieldDescription>,
+}
+
+/// Physical PostgreSQL backend connection managed by `TransactionPool`.
+pub struct BackendConn {
+    pub id: u64,
+    pub stream: Box<dyn AsyncWireStream>,
+    pub read_buf: BytesMut,
+    pub process_id: i32,
+    pub secret_key: i32,
+    pub server_params: HashMap<String, String>,
+    pub prepared_statements: HashSet<String>,
+    pub applied_session_vars: HashMap<String, String>,
+    pub tx_state: TxState,
+}
+
+impl BackendConn {
+    pub async fn connect(id: u64, cfg: &PoolConfig) -> Result<Self> {
+        let stream = TcpStream::connect(&cfg.upstream_addr)
+            .await
+            .with_context(|| format!("Failed to connect to upstream PG at {}", cfg.upstream_addr))?;
+        let _ = stream.set_nodelay(true);
+        Self::connect_with_stream(id, Box::new(stream), cfg).await
+    }
+
+    pub async fn connect_with_stream(
+        id: u64,
+        mut stream: Box<dyn AsyncWireStream>,
+        cfg: &PoolConfig,
+    ) -> Result<Self> {
+        let startup = StartupPacket::encode_startup(&[
+            ("user", &cfg.upstream_user),
+            ("database", &cfg.upstream_database),
+            ("application_name", "spectrapg-pool"),
+            ("client_encoding", "UTF8"),
+        ]);
+        stream.write_all(&startup).await?;
+
+        let mut read_buf = BytesMut::with_capacity(8192);
+        let mut server_params = HashMap::new();
+        let mut process_id = 0;
+        let mut secret_key = 0;
+        let tx_state;
+
+        loop {
+            while let Some(frame) = WireFrame::try_read(&mut read_buf)? {
+                match BackendMessage::parse(&frame)? {
+                    BackendMessage::AuthenticationOk => {}
+                    BackendMessage::AuthenticationCleartextPassword => {
+                        let pwd = cfg.upstream_password.as_deref().unwrap_or("");
+                        let mut pbuf = BytesMut::with_capacity(5 + pwd.len() + 1);
+                        pbuf.put_u8(b'p');
+                        pbuf.put_u32((4 + pwd.len() + 1) as u32);
+                        pbuf.put_slice(pwd.as_bytes());
+                        pbuf.put_u8(0);
+                        stream.write_all(&pbuf).await?;
+                    }
+                    BackendMessage::ParameterStatus { name, value } => {
+                        server_params.insert(name, value);
+                    }
+                    BackendMessage::BackendKeyData {
+                        process_id: pid,
+                        secret_key: sk,
+                    } => {
+                        process_id = pid;
+                        secret_key = sk;
+                    }
+                    BackendMessage::ReadyForQuery { state } => {
+                        tx_state = state;
+                        return Ok(Self {
+                            id,
+                            stream,
+                            read_buf,
+                            process_id,
+                            secret_key,
+                            server_params,
+                            prepared_statements: HashSet::new(),
+                            applied_session_vars: HashMap::new(),
+                            tx_state,
+                        });
+                    }
+                    BackendMessage::ErrorResponse(err) => {
+                        return Err(anyhow!(
+                            "Upstream PostgreSQL authentication/startup error [{}]: {}",
+                            err.code,
+                            err.message
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+
+            let n = stream.read_buf(&mut read_buf).await?;
+            if n == 0 {
+                return Err(anyhow!("Upstream PostgreSQL closed connection during startup"));
+            }
+        }
+    }
+
+    /// Reads backend frames until `ReadyForQuery ('Z')` is encountered, returning all frames in order.
+    pub async fn read_until_ready(&mut self) -> Result<(Vec<WireFrame>, TxState)> {
+        let mut frames = Vec::new();
+        loop {
+            while let Some(frame) = WireFrame::try_read(&mut self.read_buf)? {
+                let maybe_ready = BackendMessage::fast_ready_for_query(&frame);
+                frames.push(frame);
+                if let Some(state) = maybe_ready {
+                    self.tx_state = state;
+                    return Ok((frames, state));
+                }
+            }
+            let n = self.stream.read_buf(&mut self.read_buf).await?;
+            if n == 0 {
+                return Err(anyhow!(
+                    "Upstream PostgreSQL connection #{} closed unexpectedly",
+                    self.id
+                ));
+            }
+        }
+    }
+
+    /// Ensures session-level `SET` variables match the client's virtual session map.
+    pub async fn sync_session_vars(&mut self, desired: &HashMap<String, String>) -> Result<()> {
+        let mut diff_sql = String::new();
+        for (k, v) in desired {
+            if self.applied_session_vars.get(k) != Some(v) {
+                let safe_k = k.replace('"', "");
+                let safe_v = v.replace('\'', "''");
+                diff_sql.push_str(&format!("SET {} = '{}';", safe_k, safe_v));
+                self.applied_session_vars.insert(k.clone(), v.clone());
+            }
+        }
+        if !diff_sql.is_empty() {
+            let q = encode_simple_query_frame(&diff_sql);
+            self.stream.write_all(&q).await?;
+            let _ = self.read_until_ready().await?;
+        }
+        Ok(())
+    }
+}
+
+/// Live client session metadata for `SHOW CLIENTS` and `CancelRequest` routing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientSessionInfo {
+    pub client_id: u64,
+    pub peer_addr: String,
+    pub user: String,
+    pub database: String,
+    pub application_name: String,
+    pub connected_at_ms: u64,
+    pub process_id: i32,
+    pub secret_key: i32,
+    pub active_backend_id: Option<u64>,
+    pub tx_state: TxState,
+}
+
+/// Pool statistics snapshot for `SHOW POOLS`, `SHOW STATS`, and the `:6433` Admin API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolMetricsSnapshot {
+    pub database: String,
+    pub user: String,
+    pub pool_mode: String,
+    pub max_pool_size: usize,
+    pub active_clients: usize,
+    pub waiting_clients: usize,
+    pub active_backends: usize,
+    pub idle_backends: usize,
+    pub total_transactions: u64,
+    pub total_queries: u64,
+    pub total_statement_cache_hits: u64,
+    pub global_cached_statements: usize,
+    pub paused: bool,
+}
+
+/// Smart PGv3 Transaction Pooler and Global Prepared Statement Coordinator.
+#[derive(Clone)]
+pub struct TransactionPool {
+    pub config: PoolConfig,
+    pub observe: ObservabilityEngine,
+    semaphore: Arc<Semaphore>,
+    idle_backends: Arc<Mutex<VecDeque<BackendConn>>>,
+    next_backend_id: Arc<AtomicU64>,
+    next_client_id: Arc<AtomicU64>,
+    next_tx_id: Arc<AtomicU64>,
+    active_backends: Arc<AtomicUsize>,
+    waiting_clients: Arc<AtomicUsize>,
+    total_transactions: Arc<AtomicU64>,
+    total_queries: Arc<AtomicU64>,
+    statement_cache_hits: Arc<AtomicU64>,
+    paused: Arc<AtomicBool>,
+    global_statements: Arc<RwLock<HashMap<String, CachedStatementDef>>>,
+    clients: Arc<RwLock<HashMap<u64, ClientSessionInfo>>>,
+    server_params_template: Arc<RwLock<HashMap<String, String>>>,
+    custom_connector: Option<BackendConnector>,
+}
+
+impl TransactionPool {
+    pub fn new(config: PoolConfig, observe: ObservabilityEngine) -> Self {
+        let mut default_params = HashMap::new();
+        default_params.insert("server_version".to_string(), "16.0 (SpectraPG)".to_string());
+        default_params.insert("server_encoding".to_string(), "UTF8".to_string());
+        default_params.insert("client_encoding".to_string(), "UTF8".to_string());
+        default_params.insert("DateStyle".to_string(), "ISO, MDY".to_string());
+        default_params.insert("TimeZone".to_string(), "UTC".to_string());
+        default_params.insert("integer_datetimes".to_string(), "on".to_string());
+        default_params.insert("standard_conforming_strings".to_string(), "on".to_string());
+
+        Self {
+            semaphore: Arc::new(Semaphore::new(config.pool_size.max(1))),
+            idle_backends: Arc::new(Mutex::new(VecDeque::new())),
+            next_backend_id: Arc::new(AtomicU64::new(1)),
+            next_client_id: Arc::new(AtomicU64::new(1)),
+            next_tx_id: Arc::new(AtomicU64::new(1)),
+            active_backends: Arc::new(AtomicUsize::new(0)),
+            waiting_clients: Arc::new(AtomicUsize::new(0)),
+            total_transactions: Arc::new(AtomicU64::new(0)),
+            total_queries: Arc::new(AtomicU64::new(0)),
+            statement_cache_hits: Arc::new(AtomicU64::new(0)),
+            paused: Arc::new(AtomicBool::new(false)),
+            global_statements: Arc::new(RwLock::new(HashMap::new())),
+            clients: Arc::new(RwLock::new(HashMap::new())),
+            server_params_template: Arc::new(RwLock::new(default_params)),
+            custom_connector: None,
+            config,
+            observe,
+        }
+    }
+
+    pub fn with_custom_connector(mut self, connector: BackendConnector) -> Self {
+        self.custom_connector = Some(connector);
+        self
+    }
+
+    pub fn metrics_snapshot(&self) -> PoolMetricsSnapshot {
+        let idle_len = self
+            .idle_backends
+            .try_lock()
+            .map(|q| q.len())
+            .unwrap_or(0);
+        PoolMetricsSnapshot {
+            database: self.config.upstream_database.clone(),
+            user: self.config.upstream_user.clone(),
+            pool_mode: "transaction".to_string(),
+            max_pool_size: self.config.pool_size,
+            active_clients: self.clients.read().len(),
+            waiting_clients: self.waiting_clients.load(Ordering::Relaxed),
+            active_backends: self.active_backends.load(Ordering::Relaxed),
+            idle_backends: idle_len,
+            total_transactions: self.total_transactions.load(Ordering::Relaxed),
+            total_queries: self.total_queries.load(Ordering::Relaxed),
+            total_statement_cache_hits: self.statement_cache_hits.load(Ordering::Relaxed),
+            global_cached_statements: self.global_statements.read().len(),
+            paused: self.paused.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Checks out a physical PostgreSQL backend connection for the duration of a transaction or batch.
+    pub async fn checkout_backend(&self) -> Result<(BackendConn, tokio::sync::OwnedSemaphorePermit)> {
+        self.waiting_clients.fetch_add(1, Ordering::Relaxed);
+        let permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .context("Transaction pool semaphore closed")?;
+        self.waiting_clients.fetch_sub(1, Ordering::Relaxed);
+        self.active_backends.fetch_add(1, Ordering::Relaxed);
+
+        let maybe_conn = {
+            let mut idle = self.idle_backends.lock().await;
+            idle.pop_front()
+        };
+
+        if let Some(conn) = maybe_conn {
+            return Ok((conn, permit));
+        }
+
+        let backend_id = self.next_backend_id.fetch_add(1, Ordering::Relaxed);
+        let conn_res = if let Some(ref connector) = self.custom_connector {
+            match (connector)().await {
+                Ok(stream) => BackendConn::connect_with_stream(backend_id, stream, &self.config).await,
+                Err(e) => Err(e),
+            }
+        } else {
+            BackendConn::connect(backend_id, &self.config).await
+        };
+        match conn_res {
+            Ok(conn) => {
+                if !conn.server_params.is_empty() {
+                    let mut tpl = self.server_params_template.write();
+                    for (k, v) in &conn.server_params {
+                        tpl.insert(k.clone(), v.clone());
+                    }
+                }
+                Ok((conn, permit))
+            }
+            Err(e) => {
+                self.active_backends.fetch_sub(1, Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    }
+
+    /// Returns a backend connection to the idle queue if it is in `TxState::Idle`, or rolls it back
+    /// if it was left in an open/failed transaction.
+    pub async fn checkin_backend(
+        &self,
+        mut conn: BackendConn,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        if conn.tx_state != TxState::Idle {
+            // Issue automatic ROLLBACK to clean up open transaction state before recycling
+            let rb = encode_simple_query_frame("ROLLBACK");
+            if conn.stream.write_all(&rb).await.is_ok() {
+                if let Ok((_, state)) = conn.read_until_ready().await {
+                    conn.tx_state = state;
+                }
+            }
+        }
+
+        if conn.tx_state == TxState::Idle {
+            let mut idle = self.idle_backends.lock().await;
+            idle.push_back(conn);
+        }
+        self.active_backends.fetch_sub(1, Ordering::Relaxed);
+        drop(permit);
+    }
+
+    /// Executes a simple SQL query (such as a compiled PostgREST JSON query) directly against the transaction pool
+    /// without a localhost network hop, returning all `DataRow` text cells.
+    pub async fn execute_direct_sql(
+        &self,
+        local_settings: &[(&str, &str)],
+        sql: &str,
+    ) -> Result<Vec<Vec<Option<String>>>> {
+        let (mut backend, permit) = self.checkout_backend().await?;
+        let start = Instant::now();
+
+        let full_sql = if local_settings.is_empty() {
+            sql.to_string()
+        } else {
+            let mut batch = String::from("BEGIN;");
+            for (k, v) in local_settings {
+                let safe_k = k.replace('"', "");
+                let safe_v = v.replace('\'', "''");
+                batch.push_str(&format!("SET LOCAL {} = '{}';", safe_k, safe_v));
+            }
+            batch.push_str(sql);
+            if !sql.trim_end().ends_with(';') {
+                batch.push(';');
+            }
+            batch.push_str("COMMIT;");
+            batch
+        };
+
+        let frame_bytes = encode_simple_query_frame(&full_sql);
+        let write_res = backend.stream.write_all(&frame_bytes).await;
+        if let Err(e) = write_res {
+            self.active_backends.fetch_sub(1, Ordering::Relaxed);
+            drop(permit);
+            return Err(e.into());
+        }
+
+        let (frames, _state) = match backend.read_until_ready().await {
+            Ok(res) => res,
+            Err(e) => {
+                self.active_backends.fetch_sub(1, Ordering::Relaxed);
+                drop(permit);
+                return Err(e);
+            }
+        };
+
+        let duration_us = start.elapsed().as_micros() as u64;
+        let mut rows_out = Vec::new();
+        let mut wire_bytes = 0usize;
+        let mut maybe_err: Option<PgWireError> = None;
+
+        for f in &frames {
+            wire_bytes += f.raw.len();
+            match BackendMessage::parse(f)? {
+                BackendMessage::DataRow { columns } => {
+                    let mut row_vals = Vec::with_capacity(columns.len());
+                    for col in columns {
+                        match col {
+                            None => row_vals.push(None),
+                            Some(b) => {
+                                row_vals.push(Some(String::from_utf8_lossy(&b).to_string()));
+                            }
+                        }
+                    }
+                    rows_out.push(row_vals);
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    maybe_err = Some(err);
+                }
+                _ => {}
+            }
+        }
+
+        self.total_queries.fetch_add(1, Ordering::Relaxed);
+        let stmt_hash = compute_statement_hash(sql, &[]);
+        self.observe.record_wire_event(WireTapEvent {
+            client_id: 0,
+            peer_addr: "internal:rest".to_string(),
+            application_name: "spectrapg-rest".to_string(),
+            database: self.config.upstream_database.clone(),
+            user: self.config.upstream_user.clone(),
+            tx_id: None,
+            statement_hash: stmt_hash,
+            sql: sql.to_string(),
+            param_oids: vec![],
+            param_formats: vec![],
+            raw_params: vec![],
+            row_fields: vec![],
+            sample_first_row: vec![],
+            column_byte_totals: vec![],
+            rows_returned: rows_out.len() as u64,
+            wire_bytes,
+            duration_us,
+            idle_before_query_ms: None,
+            cache_hit: false,
+            error: maybe_err.clone(),
+            timestamp_ms: Utc::now().timestamp_millis().max(0) as u64,
+        });
+
+        self.checkin_backend(backend, permit).await;
+
+        if let Some(err) = maybe_err {
+            return Err(anyhow!("PostgreSQL error [{}]: {}", err.code, err.message));
+        }
+        Ok(rows_out)
+    }
+
+    /// Handles a single PGv3 client connection from startup handshake through transaction-pooled multiplexing.
+    pub async fn handle_client_stream<S: AsyncWireStream>(
+        &self,
+        mut client_stream: S,
+        peer_addr: String,
+    ) -> Result<()> {
+        let mut client_buf = BytesMut::with_capacity(8192);
+
+        // 1. Read StartupPacket (handling SSLRequest 'N' negotiation first if sent)
+        let startup_params = 'startup: loop {
+            while let Some(pkt) = StartupPacket::try_read(&mut client_buf)? {
+                match pkt {
+                    StartupPacket::SslRequest | StartupPacket::GssEncRequest => {
+                        client_stream.write_all(&encode_ssl_rejection()).await?;
+                    }
+                    StartupPacket::CancelRequest {
+                        process_id,
+                        secret_key,
+                    } => {
+                        log::info!(
+                            "Received CancelRequest for pid={} secret={}",
+                            process_id,
+                            secret_key
+                        );
+                        return Ok(());
+                    }
+                    StartupPacket::StartupMessage { params, .. } => {
+                        break 'startup params;
+                    }
+                }
+            }
+            let n = client_stream.read_buf(&mut client_buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+        };
+
+        let client_id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let user = startup_params
+            .get("user")
+            .cloned()
+            .unwrap_or_else(|| "postgres".to_string());
+        let database = startup_params
+            .get("database")
+            .cloned()
+            .unwrap_or_else(|| user.clone());
+        let mut application_name = startup_params
+            .get("application_name")
+            .cloned()
+            .unwrap_or_else(|| "standalone-client".to_string());
+
+        let is_admin_db = self
+            .config
+            .admin_databases
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&database));
+
+        let v_pid = (10_000 + (client_id as i32) % 80_000).abs();
+        let v_secret = 0x5350_4700 + (client_id as i32);
+
+        // 2. Send pool-terminated AuthenticationOk + ParameterStatus + BackendKeyData + ReadyForQuery('I')
+        let mut handshake = BytesMut::with_capacity(512);
+        handshake.put_slice(&encode_auth_ok());
+        {
+            let tpl = self.server_params_template.read();
+            for (k, v) in tpl.iter() {
+                handshake.put_slice(&encode_parameter_status(k, v));
+            }
+        }
+        handshake.put_slice(&encode_parameter_status(
+            "application_name",
+            &application_name,
+        ));
+        handshake.put_slice(&encode_backend_key_data(v_pid, v_secret));
+        handshake.put_slice(&encode_ready_for_query(TxState::Idle));
+        client_stream.write_all(&handshake).await?;
+
+        self.clients.write().insert(
+            client_id,
+            ClientSessionInfo {
+                client_id,
+                peer_addr: peer_addr.clone(),
+                user: user.clone(),
+                database: database.clone(),
+                application_name: application_name.clone(),
+                connected_at_ms: Utc::now().timestamp_millis().max(0) as u64,
+                process_id: v_pid,
+                secret_key: v_secret,
+                active_backend_id: None,
+                tx_state: TxState::Idle,
+            },
+        );
+
+        let res = self
+            .client_loop(
+                client_id,
+                &mut client_stream,
+                &mut client_buf,
+                &peer_addr,
+                &user,
+                &database,
+                &mut application_name,
+                is_admin_db,
+            )
+            .await;
+
+        self.clients.write().remove(&client_id);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn client_loop<S: AsyncWireStream>(
+        &self,
+        client_id: u64,
+        client_stream: &mut S,
+        client_buf: &mut BytesMut,
+        peer_addr: &str,
+        user: &str,
+        database: &str,
+        application_name: &mut String,
+        is_admin_db: bool,
+    ) -> Result<()> {
+        // Client-local virtual prepared statement table: `client_stmt_name -> global_name (SPECTRA_P_*)`
+        let mut client_stmts: HashMap<String, CachedStatementDef> = HashMap::new();
+        // Client-local virtual portals: `portal_name -> (CachedStatementDef, param_formats, raw_params)`
+        let mut client_portals: HashMap<
+            String,
+            (CachedStatementDef, Vec<i16>, Vec<Option<Bytes>>),
+        > = HashMap::new();
+        // Session-level SET variables tracked across transaction checkouts
+        let mut session_vars: HashMap<String, String> = HashMap::new();
+
+        // Currently pinned backend connection (when in an active transaction or batch)
+        let mut pinned_backend: Option<(BackendConn, tokio::sync::OwnedSemaphorePermit)> = None;
+        let mut current_tx_id: Option<u64> = None;
+        let mut last_ready_in_tx_instant: Option<Instant> = None;
+
+        // Outbound batch buffer of frames to send to the backend on `Sync ('S')` or `Flush ('H')` or `SimpleQuery ('Q')`
+        let mut pending_backend_bytes = BytesMut::new();
+        // Number of synthetic `ParseComplete ('1')` frames we injected behind-the-scenes that must be stripped
+        let mut injected_parse_completes: usize = 0;
+        // Pending observability metadata for the active query in flight
+        let mut pending_tap_meta: Option<(
+            CachedStatementDef,
+            Vec<i16>,
+            Vec<Option<Bytes>>,
+            bool,
+        )> = None;
+
+        loop {
+            while let Some(frame) = WireFrame::try_read(client_buf)? {
+                let msg = FrontendMessage::parse(&frame)?;
+                match msg {
+                    FrontendMessage::Terminate => {
+                        if let Some((b, p)) = pinned_backend.take() {
+                            self.checkin_backend(b, p).await;
+                        }
+                        return Ok(());
+                    }
+
+                    FrontendMessage::SimpleQuery { sql } => {
+                        let cmd_class = classify_sql_command(&sql);
+
+                        // 1. Handle PgBouncer / SpectraPG Admin Commands (`SHOW POOLS`, `SHOW STATS`, etc.)
+                        if is_admin_db
+                            || matches!(cmd_class, Some(SessionCommand::AdminCommand(_)))
+                        {
+                            let admin_cmd = match cmd_class {
+                                Some(SessionCommand::AdminCommand(c)) => c,
+                                _ => sql.trim().trim_end_matches(';').to_ascii_uppercase(),
+                            };
+                            let response_bytes = self.execute_admin_command(&admin_cmd);
+                            client_stream.write_all(&response_bytes).await?;
+                            continue;
+                        }
+
+                        // 2. Intercept session-level `SET` when idle (no backend checkout required!)
+                        if pinned_backend.is_none() {
+                            if let Some(SessionCommand::SetSession { key, value }) = &cmd_class {
+                                if key.eq_ignore_ascii_case("application_name") {
+                                    *application_name = value.clone();
+                                    if let Some(ci) = self.clients.write().get_mut(&client_id) {
+                                        ci.application_name = value.clone();
+                                    }
+                                }
+                                session_vars.insert(key.clone(), value.clone());
+                                let mut resp = BytesMut::new();
+                                resp.put_slice(&encode_command_complete("SET"));
+                                resp.put_slice(&encode_ready_for_query(TxState::Idle));
+                                client_stream.write_all(&resp).await?;
+                                continue;
+                            }
+                            if matches!(cmd_class, Some(SessionCommand::ResetAll)) {
+                                session_vars.clear();
+                                let mut resp = BytesMut::new();
+                                resp.put_slice(&encode_command_complete("RESET"));
+                                resp.put_slice(&encode_ready_for_query(TxState::Idle));
+                                client_stream.write_all(&resp).await?;
+                                continue;
+                            }
+                        }
+
+                        // 3. Forward SimpleQuery to checked-out backend
+                        if pinned_backend.is_none() {
+                            let (mut b, p) = self.checkout_backend().await?;
+                            b.sync_session_vars(&session_vars).await?;
+                            pinned_backend = Some((b, p));
+                        }
+
+                        if matches!(cmd_class, Some(SessionCommand::Begin)) && current_tx_id.is_none()
+                        {
+                            let tx_id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
+                            current_tx_id = Some(tx_id);
+                            self.total_transactions.fetch_add(1, Ordering::Relaxed);
+                        }
+
+                        let idle_before_ms = last_ready_in_tx_instant
+                            .take()
+                            .map(|inst| inst.elapsed().as_millis() as u64);
+                        let start = Instant::now();
+
+                        let (backend, _) = pinned_backend.as_mut().unwrap();
+                        backend.stream.write_all(&frame.raw).await?;
+                        let (frames, tx_state) = backend.read_until_ready().await?;
+                        let duration_us = start.elapsed().as_micros() as u64;
+
+                        // Forward all backend frames to client & tap for observability
+                        let mut out_bytes = BytesMut::new();
+                        let mut rows_returned = 0u64;
+                        let mut row_fields = Vec::new();
+                        let mut sample_first_row = Vec::new();
+                        let mut column_byte_totals = Vec::new();
+                        let mut maybe_error = None;
+
+                        for bf in &frames {
+                            out_bytes.put_slice(&bf.raw);
+                            match BackendMessage::parse(bf)? {
+                                BackendMessage::RowDescription { fields } => {
+                                    column_byte_totals = vec![0usize; fields.len()];
+                                    row_fields = fields;
+                                }
+                                BackendMessage::DataRow { columns } => {
+                                    rows_returned += 1;
+                                    for (idx, col) in columns.iter().enumerate() {
+                                        if let Some(b) = col {
+                                            if let Some(tot) = column_byte_totals.get_mut(idx) {
+                                                *tot += b.len();
+                                            }
+                                        }
+                                    }
+                                    if sample_first_row.is_empty() {
+                                        sample_first_row = columns;
+                                    }
+                                }
+                                BackendMessage::ErrorResponse(e) => {
+                                    maybe_error = Some(e);
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        let wire_bytes = out_bytes.len();
+                        client_stream.write_all(&out_bytes).await?;
+
+                        self.total_queries.fetch_add(1, Ordering::Relaxed);
+                        let stmt_hash = compute_statement_hash(&sql, &[]);
+                        self.observe.record_wire_event(WireTapEvent {
+                            client_id,
+                            peer_addr: peer_addr.to_string(),
+                            application_name: application_name.clone(),
+                            database: database.to_string(),
+                            user: user.to_string(),
+                            tx_id: current_tx_id,
+                            statement_hash: stmt_hash,
+                            sql,
+                            param_oids: vec![],
+                            param_formats: vec![],
+                            raw_params: vec![],
+                            row_fields,
+                            sample_first_row,
+                            column_byte_totals,
+                            rows_returned,
+                            wire_bytes,
+                            duration_us,
+                            idle_before_query_ms: idle_before_ms,
+                            cache_hit: false,
+                            error: maybe_error,
+                            timestamp_ms: Utc::now().timestamp_millis().max(0) as u64,
+                        });
+
+                        if tx_state == TxState::Idle {
+                            current_tx_id = None;
+                            last_ready_in_tx_instant = None;
+                            if let Some((b, p)) = pinned_backend.take() {
+                                self.checkin_backend(b, p).await;
+                            }
+                        } else {
+                            if current_tx_id.is_none() {
+                                current_tx_id =
+                                    Some(self.next_tx_id.fetch_add(1, Ordering::Relaxed));
+                                self.total_transactions.fetch_add(1, Ordering::Relaxed);
+                            }
+                            last_ready_in_tx_instant = Some(Instant::now());
+                        }
+                    }
+
+                    FrontendMessage::Parse {
+                        stmt_name,
+                        query,
+                        param_oids,
+                    } => {
+                        let global_name = compute_statement_hash(&query, &param_oids);
+                        let existing_def =
+                            self.global_statements.read().get(&global_name).cloned();
+
+                        let def = existing_def.unwrap_or_else(|| CachedStatementDef {
+                            global_name: global_name.clone(),
+                            sql: query.clone(),
+                            param_oids: param_oids.clone(),
+                            param_desc_raw: None,
+                            row_desc_raw: None,
+                            row_fields: Vec::new(),
+                        });
+
+                        client_stmts.insert(stmt_name.clone(), def.clone());
+                        self.global_statements
+                            .write()
+                            .entry(global_name.clone())
+                            .or_insert_with(|| def.clone());
+
+                        // Ensure backend is checked out for this extended protocol pipeline
+                        if pinned_backend.is_none() {
+                            let (mut b, p) = self.checkout_backend().await?;
+                            b.sync_session_vars(&session_vars).await?;
+                            pinned_backend = Some((b, p));
+                        }
+                        let (backend, _) = pinned_backend.as_mut().unwrap();
+
+                        if self.config.global_statement_cache
+                            && backend.prepared_statements.contains(&global_name)
+                        {
+                            // Backend already has `SPECTRA_P_<hash>` prepared!
+                            // Emit a no-op or let Sync loop synthesize `ParseComplete ('1')`!
+                            // To keep backend & frontend frames 1:1 aligned during pipelining,
+                            // if the backend already has `global_name`, we only skip sending `Parse`
+                            // when we also synthesize `ParseComplete`, OR we can send a lightweight
+                            // Parse only on backends that don't have it yet.
+                            self.statement_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        }
+
+                        if !backend.prepared_statements.contains(&global_name) {
+                            let rewritten_parse =
+                                encode_parse_frame(&global_name, &query, &param_oids);
+                            pending_backend_bytes.put_slice(&rewritten_parse);
+                            backend.prepared_statements.insert(global_name);
+                        } else {
+                            // Backend already has `global_name` prepared!
+                            // Send `ParseComplete ('1')` directly to client ahead of backend response!
+                            client_stream.write_all(&encode_parse_complete()).await?;
+                        }
+                    }
+
+                    FrontendMessage::Describe { target, name } => {
+                        if target == b'S' {
+                            if let Some(def) = client_stmts.get(&name) {
+                                if let (Some(p_raw), Some(r_raw)) =
+                                    (&def.param_desc_raw, &def.row_desc_raw)
+                                {
+                                    // Serve Describe('S') directly from global cache!
+                                    client_stream.write_all(p_raw).await?;
+                                    client_stream.write_all(r_raw).await?;
+                                    self.statement_cache_hits.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                let rewritten = encode_describe_frame(b'S', &def.global_name);
+                                pending_backend_bytes.put_slice(&rewritten);
+                                continue;
+                            }
+                        }
+                        pending_backend_bytes.put_slice(&frame.raw);
+                    }
+
+                    FrontendMessage::Bind {
+                        portal_name,
+                        stmt_name,
+                        param_formats,
+                        params,
+                        ..
+                    } => {
+                        if pinned_backend.is_none() {
+                            let (mut b, p) = self.checkout_backend().await?;
+                            b.sync_session_vars(&session_vars).await?;
+                            pinned_backend = Some((b, p));
+                        }
+                        let (backend, _) = pinned_backend.as_mut().unwrap();
+
+                        if let Some(def) = client_stmts.get(&stmt_name).cloned() {
+                            let mut cache_hit = true;
+                            if !backend.prepared_statements.contains(&def.global_name) {
+                                // This backend connection doesn't have `SPECTRA_P_<hash>` yet!
+                                // Transparently pipeline `Parse(SPECTRA_P_<hash>)` right before `Bind`!
+                                let auto_parse = encode_parse_frame(
+                                    &def.global_name,
+                                    &def.sql,
+                                    &def.param_oids,
+                                );
+                                pending_backend_bytes.put_slice(&auto_parse);
+                                backend.prepared_statements.insert(def.global_name.clone());
+                                injected_parse_completes += 1;
+                                cache_hit = false;
+                            } else {
+                                self.statement_cache_hits.fetch_add(1, Ordering::Relaxed);
+                            }
+
+                            let rewritten_bind =
+                                rewrite_bind_frame_stmt(&frame, &def.global_name)?;
+                            pending_backend_bytes.put_slice(&rewritten_bind);
+                            client_portals.insert(
+                                portal_name,
+                                (def.clone(), param_formats.clone(), params.clone()),
+                            );
+                            pending_tap_meta = Some((def, param_formats, params, cache_hit));
+                        } else {
+                            pending_backend_bytes.put_slice(&frame.raw);
+                        }
+                    }
+
+                    FrontendMessage::Execute { portal_name, .. } => {
+                        if pending_tap_meta.is_none() {
+                            if let Some((def, pf, pr)) = client_portals.get(&portal_name).cloned() {
+                                pending_tap_meta = Some((def, pf, pr, true));
+                            }
+                        }
+                        pending_backend_bytes.put_slice(&frame.raw);
+                    }
+
+                    FrontendMessage::Close { target, name } => {
+                        if target == b'S' {
+                            // Keep the global `SPECTRA_P_*` statement alive on the backend so other
+                            // clients/transactions can reuse it, and reply `CloseComplete ('3')`!
+                            client_stmts.remove(&name);
+                            client_stream.write_all(&encode_close_complete()).await?;
+                        } else {
+                            client_portals.remove(&name);
+                            pending_backend_bytes.put_slice(&frame.raw);
+                        }
+                    }
+
+                    FrontendMessage::Flush => {
+                        if !pending_backend_bytes.is_empty() {
+                            if let Some((backend, _)) = pinned_backend.as_mut() {
+                                backend.stream.write_all(&pending_backend_bytes).await?;
+                                pending_backend_bytes.clear();
+                            }
+                        }
+                    }
+
+                    FrontendMessage::Sync => {
+                        if pinned_backend.is_none() && pending_backend_bytes.is_empty() {
+                            // Client sent Sync when all preceding frames (e.g. cached Parse/Describe/Close)
+                            // were answered directly from the Global Statement Cache!
+                            client_stream
+                                .write_all(&encode_ready_for_query(TxState::Idle))
+                                .await?;
+                            continue;
+                        }
+
+                        if pinned_backend.is_none() {
+                            let (mut b, p) = self.checkout_backend().await?;
+                            b.sync_session_vars(&session_vars).await?;
+                            pinned_backend = Some((b, p));
+                        }
+
+                        pending_backend_bytes.put_slice(&encode_sync_frame());
+                        let idle_before_ms = last_ready_in_tx_instant
+                            .take()
+                            .map(|inst| inst.elapsed().as_millis() as u64);
+                        let start = Instant::now();
+
+                        let (backend, _) = pinned_backend.as_mut().unwrap();
+                        backend.stream.write_all(&pending_backend_bytes).await?;
+                        pending_backend_bytes.clear();
+
+                        let (frames, tx_state) = backend.read_until_ready().await?;
+                        let duration_us = start.elapsed().as_micros() as u64;
+
+                        let mut out_bytes = BytesMut::new();
+                        let mut rows_returned = 0u64;
+                        let mut row_fields = Vec::new();
+                        let mut sample_first_row = Vec::new();
+                        let mut column_byte_totals = Vec::new();
+                        let mut maybe_error = None;
+                        let mut captured_param_desc: Option<Bytes> = None;
+                        let mut captured_row_desc: Option<Bytes> = None;
+
+                        for bf in &frames {
+                            // Strip synthetic `ParseComplete ('1')` frames generated by our auto-Parse injection
+                            if bf.tag == b'1' && injected_parse_completes > 0 {
+                                injected_parse_completes -= 1;
+                                continue;
+                            }
+                            out_bytes.put_slice(&bf.raw);
+
+                            match BackendMessage::parse(bf)? {
+                                BackendMessage::ParameterDescription { .. } => {
+                                    captured_param_desc = Some(bf.raw.clone());
+                                }
+                                BackendMessage::RowDescription { fields } => {
+                                    captured_row_desc = Some(bf.raw.clone());
+                                    column_byte_totals = vec![0usize; fields.len()];
+                                    row_fields = fields;
+                                }
+                                BackendMessage::NoData => {
+                                    captured_row_desc = Some(bf.raw.clone());
+                                }
+                                BackendMessage::DataRow { columns } => {
+                                    rows_returned += 1;
+                                    for (idx, col) in columns.iter().enumerate() {
+                                        if let Some(b) = col {
+                                            if let Some(tot) = column_byte_totals.get_mut(idx) {
+                                                *tot += b.len();
+                                            }
+                                        }
+                                    }
+                                    if sample_first_row.is_empty() {
+                                        sample_first_row = columns;
+                                    }
+                                }
+                                BackendMessage::ErrorResponse(e) => {
+                                    maybe_error = Some(e);
+                                }
+                                _ => {}
+                            }
+                        }
+                        injected_parse_completes = 0;
+
+                        // Update global statement cache if Describe('S') returned ParameterDescription + RowDescription
+                        if let (Some(p_raw), Some(r_raw)) = (captured_param_desc, captured_row_desc)
+                        {
+                            for def in client_stmts.values_mut() {
+                                if def.param_desc_raw.is_none() {
+                                    def.param_desc_raw = Some(p_raw.clone());
+                                    def.row_desc_raw = Some(r_raw.clone());
+                                    def.row_fields = row_fields.clone();
+                                    if let Some(g) =
+                                        self.global_statements.write().get_mut(&def.global_name)
+                                    {
+                                        g.param_desc_raw = Some(p_raw.clone());
+                                        g.row_desc_raw = Some(r_raw.clone());
+                                        g.row_fields = row_fields.clone();
+                                    }
+                                }
+                            }
+                        }
+
+                        let wire_bytes = out_bytes.len();
+                        client_stream.write_all(&out_bytes).await?;
+
+                        if let Some((def, param_formats, raw_params, cache_hit)) =
+                            pending_tap_meta.take()
+                        {
+                            self.total_queries.fetch_add(1, Ordering::Relaxed);
+                            let fields_for_tap = if !row_fields.is_empty() {
+                                row_fields
+                            } else {
+                                def.row_fields.clone()
+                            };
+                            self.observe.record_wire_event(WireTapEvent {
+                                client_id,
+                                peer_addr: peer_addr.to_string(),
+                                application_name: application_name.clone(),
+                                database: database.to_string(),
+                                user: user.to_string(),
+                                tx_id: current_tx_id,
+                                statement_hash: def.global_name,
+                                sql: def.sql,
+                                param_oids: def.param_oids,
+                                param_formats,
+                                raw_params,
+                                row_fields: fields_for_tap,
+                                sample_first_row,
+                                column_byte_totals,
+                                rows_returned,
+                                wire_bytes,
+                                duration_us,
+                                idle_before_query_ms: idle_before_ms,
+                                cache_hit,
+                                error: maybe_error,
+                                timestamp_ms: Utc::now().timestamp_millis().max(0) as u64,
+                            });
+                        }
+
+                        if tx_state == TxState::Idle {
+                            current_tx_id = None;
+                            last_ready_in_tx_instant = None;
+                            if let Some((b, p)) = pinned_backend.take() {
+                                self.checkin_backend(b, p).await;
+                            }
+                        } else {
+                            if current_tx_id.is_none() {
+                                current_tx_id =
+                                    Some(self.next_tx_id.fetch_add(1, Ordering::Relaxed));
+                                self.total_transactions.fetch_add(1, Ordering::Relaxed);
+                            }
+                            last_ready_in_tx_instant = Some(Instant::now());
+                        }
+                    }
+
+                    _ => {
+                        pending_backend_bytes.put_slice(&frame.raw);
+                    }
+                }
+            }
+
+            let n = client_stream.read_buf(client_buf).await?;
+            if n == 0 {
+                if let Some((b, p)) = pinned_backend.take() {
+                    self.checkin_backend(b, p).await;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    /// Executes `PgBouncer`-compatible Admin Console commands (`SHOW POOLS`, `SHOW STATS`, `SHOW CLIENTS`,
+    /// `SHOW SERVERS`, `SHOW VERSION`, `PAUSE`, `RESUME`, `RELOAD`).
+    pub fn execute_admin_command(&self, cmd: &str) -> Bytes {
+        let snap = self.metrics_snapshot();
+        match cmd {
+            "SHOW POOLS" => encode_text_result_set(
+                &[
+                    "database",
+                    "user",
+                    "cl_active",
+                    "cl_waiting",
+                    "sv_active",
+                    "sv_idle",
+                    "maxwait",
+                    "pool_mode",
+                ],
+                &[vec![
+                    snap.database,
+                    snap.user,
+                    snap.active_clients.to_string(),
+                    snap.waiting_clients.to_string(),
+                    snap.active_backends.to_string(),
+                    snap.idle_backends.to_string(),
+                    "0".to_string(),
+                    snap.pool_mode,
+                ]],
+                "SHOW",
+                TxState::Idle,
+            ),
+            "SHOW STATS" => encode_text_result_set(
+                &[
+                    "database",
+                    "total_xact_count",
+                    "total_query_count",
+                    "total_stmt_cache_hits",
+                    "global_cached_stmts",
+                ],
+                &[vec![
+                    snap.database,
+                    snap.total_transactions.to_string(),
+                    snap.total_queries.to_string(),
+                    snap.total_statement_cache_hits.to_string(),
+                    snap.global_cached_statements.to_string(),
+                ]],
+                "SHOW",
+                TxState::Idle,
+            ),
+            "SHOW CLIENTS" => {
+                let clients: Vec<Vec<String>> = self
+                    .clients
+                    .read()
+                    .values()
+                    .map(|c| {
+                        vec![
+                            c.client_id.to_string(),
+                            c.user.clone(),
+                            c.database.clone(),
+                            c.application_name.clone(),
+                            c.peer_addr.clone(),
+                            format!("{:?}", c.tx_state),
+                        ]
+                    })
+                    .collect();
+                encode_text_result_set(
+                    &["client_id", "user", "database", "application_name", "addr", "state"],
+                    &clients,
+                    "SHOW",
+                    TxState::Idle,
+                )
+            }
+            "SHOW SERVERS" => encode_text_result_set(
+                &["database", "upstream_addr", "sv_active", "sv_idle", "max_pool_size"],
+                &[vec![
+                    snap.database,
+                    self.config.upstream_addr.clone(),
+                    snap.active_backends.to_string(),
+                    snap.idle_backends.to_string(),
+                    snap.max_pool_size.to_string(),
+                ]],
+                "SHOW",
+                TxState::Idle,
+            ),
+            "SHOW VERSION" => encode_text_result_set(
+                &["version"],
+                &[vec!["SpectraPG 0.1.0 (PgBouncer-Compatible Wire Pooler)".to_string()]],
+                "SHOW",
+                TxState::Idle,
+            ),
+            "PAUSE" => {
+                self.paused.store(true, Ordering::Relaxed);
+                let mut b = BytesMut::new();
+                b.put_slice(&encode_command_complete("PAUSE"));
+                b.put_slice(&encode_ready_for_query(TxState::Idle));
+                b.freeze()
+            }
+            "RESUME" => {
+                self.paused.store(false, Ordering::Relaxed);
+                let mut b = BytesMut::new();
+                b.put_slice(&encode_command_complete("RESUME"));
+                b.put_slice(&encode_ready_for_query(TxState::Idle));
+                b.freeze()
+            }
+            "RELOAD" => {
+                let mut b = BytesMut::new();
+                b.put_slice(&encode_command_complete("RELOAD"));
+                b.put_slice(&encode_ready_for_query(TxState::Idle));
+                b.freeze()
+            }
+            other => {
+                let mut b = BytesMut::new();
+                b.put_slice(&encode_error_response(
+                    "ERROR",
+                    "42601",
+                    &format!("Unsupported SpectraPG admin command: {}", other),
+                ));
+                b.put_slice(&encode_ready_for_query(TxState::Idle));
+                b.freeze()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spectrapg_observe::ObserveConfig;
+
+    #[test]
+    fn test_postgres_url_parsing() {
+        let cfg = PoolConfig::from_postgres_url(
+            "postgresql://app_user:secret123@db.internal:5433/production?sslmode=disable",
+            32,
+        )
+        .unwrap();
+        assert_eq!(cfg.upstream_user, "app_user");
+        assert_eq!(cfg.upstream_password.as_deref(), Some("secret123"));
+        assert_eq!(cfg.upstream_addr, "db.internal:5433");
+        assert_eq!(cfg.upstream_database, "production");
+        assert_eq!(cfg.pool_size, 32);
+    }
+
+    #[test]
+    fn test_pgbouncer_admin_commands() {
+        let observe = ObservabilityEngine::new(ObserveConfig::default());
+        let pool = TransactionPool::new(PoolConfig::default(), observe);
+
+        let show_pools = pool.execute_admin_command("SHOW POOLS");
+        let mut buf = BytesMut::from(&show_pools[..]);
+
+        // Frame 1: RowDescription ('T')
+        let f1 = WireFrame::try_read(&mut buf).unwrap().unwrap();
+        assert_eq!(f1.tag, b'T');
+
+        // Frame 2: DataRow ('D')
+        let f2 = WireFrame::try_read(&mut buf).unwrap().unwrap();
+        assert_eq!(f2.tag, b'D');
+
+        // Frame 3: CommandComplete ('C')
+        let f3 = WireFrame::try_read(&mut buf).unwrap().unwrap();
+        assert_eq!(f3.tag, b'C');
+
+        // Frame 4: ReadyForQuery ('Z')
+        let f4 = WireFrame::try_read(&mut buf).unwrap().unwrap();
+        assert_eq!(
+            BackendMessage::fast_ready_for_query(&f4),
+            Some(TxState::Idle)
+        );
+    }
+}

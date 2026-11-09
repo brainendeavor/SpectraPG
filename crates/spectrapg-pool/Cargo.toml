@@ -1,0 +1,20 @@
+[package]
+name = "spectrapg-pool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Smart PGv3 transaction pooler, global prepared statement remapper (SPECTRA_P_*), session state tracker, and PgBouncer-compatible admin console"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+spectrapg-catalog.workspace = true
+spectrapg-observe.workspace = true
+spectrapg-protocol.workspace = true
+tokio.workspace = true
+uuid.workspace = true
