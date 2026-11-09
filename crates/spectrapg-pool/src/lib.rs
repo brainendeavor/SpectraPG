@@ -579,7 +579,11 @@ impl TransactionPool {
 
         self.total_queries.fetch_add(1, Ordering::Relaxed);
         let stmt_hash = compute_statement_hash(sql, &[]);
-        self.observe.record_wire_event(WireTapEvent {
+        let mut local_tags = HashMap::new();
+        for (k, v) in local_settings {
+            local_tags.insert((*k).to_string(), (*v).to_string());
+        }
+        self.observe.tap_wire_event(WireTapEvent {
             client_id: 0,
             peer_addr: "internal:rest".to_string(),
             application_name: "spectrapg-rest".to_string(),
@@ -601,6 +605,7 @@ impl TransactionPool {
             cache_hit: false,
             error: maybe_err.clone(),
             timestamp_ms: Utc::now().timestamp_millis().max(0) as u64,
+            session_tags: local_tags,
         });
 
         self.checkin_backend(backend, permit).await;
@@ -829,6 +834,11 @@ impl TransactionPool {
                             }
                         }
 
+                        // Track SET LOCAL variables inside the current transaction for observability correlation
+                        if let Some(SessionCommand::SetLocal { key, value }) = &cmd_class {
+                            session_vars.insert(key.clone(), value.clone());
+                        }
+
                         // 3. Forward SimpleQuery to checked-out backend
                         if pinned_backend.is_none() {
                             let (mut b, p) = self.checkout_backend().await?;
@@ -893,7 +903,7 @@ impl TransactionPool {
 
                         self.total_queries.fetch_add(1, Ordering::Relaxed);
                         let stmt_hash = compute_statement_hash(&sql, &[]);
-                        self.observe.record_wire_event(WireTapEvent {
+                        self.observe.tap_wire_event(WireTapEvent {
                             client_id,
                             peer_addr: peer_addr.to_string(),
                             application_name: application_name.clone(),
@@ -915,6 +925,7 @@ impl TransactionPool {
                             cache_hit: false,
                             error: maybe_error,
                             timestamp_ms: Utc::now().timestamp_millis().max(0) as u64,
+                            session_tags: session_vars.clone(),
                         });
 
                         if tx_state == TxState::Idle
@@ -1215,7 +1226,7 @@ impl TransactionPool {
                             } else {
                                 def.row_fields.clone()
                             };
-                            self.observe.record_wire_event(WireTapEvent {
+                            self.observe.tap_wire_event(WireTapEvent {
                                 client_id,
                                 peer_addr: peer_addr.to_string(),
                                 application_name: application_name.clone(),
@@ -1237,6 +1248,7 @@ impl TransactionPool {
                                 cache_hit,
                                 error: maybe_error,
                                 timestamp_ms: Utc::now().timestamp_millis().max(0) as u64,
+                                session_tags: session_vars.clone(),
                             });
                         }
 

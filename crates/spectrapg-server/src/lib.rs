@@ -251,6 +251,36 @@ pub async fn handle_admin_request(
             Ok(json_resp(StatusCode::OK, body))
         }
 
+        (Method::GET, "/api/v1/alerts/n-plus-one") => {
+            let diag = observe.diagnostics_summary(0);
+            let body = serde_json::to_vec(&diag.n_plus_one_alerts).unwrap_or_default();
+            Ok(json_resp(StatusCode::OK, body))
+        }
+
+        (Method::GET, "/api/v1/alerts/idle-in-tx") => {
+            let diag = observe.diagnostics_summary(0);
+            let body = serde_json::to_vec(&diag.idle_in_tx_alerts).unwrap_or_default();
+            Ok(json_resp(StatusCode::OK, body))
+        }
+
+        (Method::GET, "/api/v1/alerts/bloat") => {
+            let diag = observe.diagnostics_summary(0);
+            let body = serde_json::to_vec(&diag.bloat_alerts).unwrap_or_default();
+            Ok(json_resp(StatusCode::OK, body))
+        }
+
+        (Method::GET, "/api/v1/errors") => {
+            let diag = observe.diagnostics_summary(0);
+            let body = serde_json::to_vec(&diag.recent_errors).unwrap_or_default();
+            Ok(json_resp(StatusCode::OK, body))
+        }
+
+        (Method::GET, "/api/v1/explain-candidates") => {
+            let diag = observe.diagnostics_summary(0);
+            let body = serde_json::to_vec(&diag.shadow_explain_candidates).unwrap_or_default();
+            Ok(json_resp(StatusCode::OK, body))
+        }
+
         (Method::GET, "/api/v1/catalog") => {
             let snap = catalog.snapshot();
             let body = serde_json::to_vec(&*snap).unwrap_or_default();

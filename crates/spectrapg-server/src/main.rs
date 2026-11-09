@@ -37,8 +37,10 @@ async fn main() -> Result<()> {
     let cfg = SpectraPgConfig::load(config_path, &args)?;
     let pool_cfg = cfg.build_pool_config()?;
 
-    let observe = ObservabilityEngine::new(cfg.observability.clone());
     let catalog = CatalogCache::default();
+    let observe = ObservabilityEngine::new(cfg.observability.clone())
+        .with_catalog(catalog.clone())
+        .spawn_background_worker();
     let pool = Arc::new(TransactionPool::new(pool_cfg.clone(), observe.clone()));
 
     // Attempt initial non-blocking catalog introspection + LISTEN/NOTIFY watcher if upstream is reachable

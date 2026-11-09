@@ -2,6 +2,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use spectrapg_catalog::CatalogCache;
 use spectrapg_protocol::{
     DecodedValue, FieldDescription, PgWireError, decode_bind_params, decode_wire_value,
     extract_optional_trace_tags, reconstruct_sql_with_params,
@@ -9,6 +10,7 @@ use spectrapg_protocol::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::mpsc;
 
 /// Configuration for the off-hot-path observability & diagnostics engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +63,7 @@ pub struct WireTapEvent {
     pub cache_hit: bool,
     pub error: Option<PgWireError>,
     pub timestamp_ms: u64,
+    pub session_tags: HashMap<String, String>,
 }
 
 /// Decoded and correlated query span stored in the observability ring buffer.
@@ -218,6 +221,8 @@ pub struct ObservabilityEngine {
     total_errors: Arc<AtomicU64>,
     cache_hits: Arc<AtomicU64>,
     state: Arc<RwLock<ObserveState>>,
+    catalog: Option<CatalogCache>,
+    tap_tx: Option<mpsc::Sender<WireTapEvent>>,
 }
 
 impl ObservabilityEngine {
@@ -239,6 +244,39 @@ impl ObservabilityEngine {
                 burst_trackers: HashMap::new(),
                 external_operations: VecDeque::with_capacity(512),
             })),
+            catalog: None,
+            tap_tx: None,
+        }
+    }
+
+    /// Attaches the live `CatalogCache` so `correlate_query` can use `pg_catalog` foreign-key metadata
+    /// when chaining returned `DataRow` values across queries.
+    pub fn with_catalog(mut self, catalog: CatalogCache) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// Spawns an asynchronous background worker that drains a bounded `WireTapEvent` channel
+    /// off the proxy hot-path.
+    pub fn spawn_background_worker(mut self) -> Self {
+        let (tx, mut rx) = mpsc::channel::<WireTapEvent>(self.config.ring_buffer_capacity.max(256));
+        self.tap_tx = Some(tx);
+        let worker_engine = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                worker_engine.record_wire_event(ev);
+            }
+        });
+        self
+    }
+
+    /// Non-blocking hot-path entry point called by `spectrapg-pool`.
+    /// Dispatches to the background tap channel if running, or processes inline if no background worker was spawned.
+    pub fn tap_wire_event(&self, ev: WireTapEvent) {
+        if let Some(ref tx) = self.tap_tx {
+            let _ = tx.try_send(ev);
+        } else {
+            self.record_wire_event(ev);
         }
     }
 
@@ -436,6 +474,26 @@ impl ObservabilityEngine {
             });
         }
 
+        // B. Check optional session / `SET LOCAL` tags (`traceparent`, `request.spectra.trace_id`, `request.spectra.operation`)
+        if let Some(tp) = ev
+            .session_tags
+            .get("traceparent")
+            .or_else(|| ev.session_tags.get("request.spectra.trace_id"))
+        {
+            let op = ev
+                .session_tags
+                .get("request.spectra.operation")
+                .or_else(|| ev.session_tags.get("operation"))
+                .cloned()
+                .unwrap_or_else(|| "set_local_op".to_string());
+            return Some(CorrelatedContext {
+                trace_id: tp.clone(),
+                operation_name: op,
+                service: ev.application_name.clone(),
+                match_method: "set_local_tag".to_string(),
+            });
+        }
+
         // B. Zero-Touch Causal Value & Foreign-Key Fingerprinting against active ExternalOperationContexts
         let param_scalars: Vec<String> = decoded_params
             .iter()
@@ -451,19 +509,37 @@ impl ObservabilityEngine {
                 .iter()
                 .any(|val| op_ctx.scalar_values.contains(val));
             if matched {
-                // Propagate returned first-row scalar values (e.g., foreign keys like `user_id`, `order_id`)
-                // into the operation's causal set so downstream queries in the same request automatically chain!
+                // Propagate returned first-row scalar values (e.g., foreign keys like `user_id`, `order_id`,
+                // or PK/FK columns resolved via `spectrapg-catalog`) into the operation's causal set
+                // so downstream queries in the same request automatically chain!
+                let cat_snap = self.catalog.as_ref().map(|c| c.snapshot());
                 for (col_idx, cell_opt) in ev.sample_first_row.iter().enumerate() {
                     if let Some(cell_bytes) = cell_opt {
-                        let (fmt, oid) = ev
-                            .row_fields
-                            .get(col_idx)
+                        let field_meta = ev.row_fields.get(col_idx);
+                        let (fmt, oid) = field_meta
                             .map(|f| (f.format_code, f.type_oid))
                             .unwrap_or((0, 0));
-                        let decoded_col = decode_wire_value(cell_bytes, fmt, oid);
-                        if let Some(s) = decoded_col.as_scalar_string() {
-                            if s.len() >= 2 && s.len() <= 128 {
-                                op_ctx.scalar_values.insert(s);
+
+                        // If catalog metadata is available for this table OID, verify whether the column is a PK/FK or scalar identifier
+                        let is_key_or_id = match (cat_snap.as_deref(), field_meta) {
+                            (Some(cat), Some(f)) if f.table_oid != 0 => cat
+                                .get_table_by_oid(f.table_oid)
+                                .map(|tbl| {
+                                    tbl.primary_keys.contains(&f.name)
+                                        || tbl.foreign_keys.iter().any(|fk| fk.source_column == f.name)
+                                        || f.name == "id"
+                                        || f.name.ends_with("_id")
+                                })
+                                .unwrap_or(true),
+                            _ => true,
+                        };
+
+                        if is_key_or_id {
+                            let decoded_col = decode_wire_value(cell_bytes, fmt, oid);
+                            if let Some(s) = decoded_col.as_scalar_string() {
+                                if s.len() >= 2 && s.len() <= 128 {
+                                    op_ctx.scalar_values.insert(s);
+                                }
                             }
                         }
                     }
@@ -676,6 +752,7 @@ mod tests {
             cache_hit: true,
             error: None,
             timestamp_ms: 1_700_000_000_000,
+            session_tags: HashMap::new(),
         }
     }
 
@@ -803,6 +880,68 @@ mod tests {
         assert_eq!(
             summary.recent_errors[0].reconstructed_sql,
             "INSERT INTO users (id, email) VALUES (42, 'alice@example.com')"
+        );
+    }
+
+    #[test]
+    fn test_idle_in_tx_bloat_shadow_explain_and_set_local_correlation() {
+        let engine = ObservabilityEngine::new(ObserveConfig {
+            slow_query_ms: 50,
+            idle_in_tx_warn_ms: 200,
+            bloat_column_warn_bytes: 1024,
+            ..Default::default()
+        });
+
+        let mut ev = base_event(
+            3,
+            Some(77),
+            "SPECTRA_P_slow_bloat",
+            "SELECT id, payload_blob FROM audit_logs WHERE id = $1",
+        );
+        ev.duration_us = 85_000; // 85ms (> 50ms slow_query_ms)
+        ev.idle_before_query_ms = Some(340); // 340ms (> 200ms idle_in_tx_warn_ms)
+        ev.row_fields = vec![
+            FieldDescription {
+                name: "id".to_string(),
+                table_oid: 10,
+                column_attr_num: 1,
+                type_oid: OID_INT8,
+                type_size: 8,
+                type_modifier: -1,
+                format_code: 0,
+            },
+            FieldDescription {
+                name: "payload_blob".to_string(),
+                table_oid: 10,
+                column_attr_num: 2,
+                type_oid: OID_TEXT,
+                type_size: -1,
+                type_modifier: -1,
+                format_code: 0,
+            },
+        ];
+        ev.column_byte_totals = vec![8, 4096]; // 4096 bytes (> 1024 bloat threshold)
+        ev.session_tags
+            .insert("request.spectra.trace_id".to_string(), "trace-set-local-99".to_string());
+        ev.session_tags
+            .insert("request.spectra.operation".to_string(), "AuditExport".to_string());
+
+        let rec = engine.record_wire_event(ev);
+        let corr = rec.correlation.expect("SET LOCAL correlation");
+        assert_eq!(corr.trace_id, "trace-set-local-99");
+        assert_eq!(corr.operation_name, "AuditExport");
+        assert_eq!(corr.match_method, "set_local_tag");
+
+        let diag = engine.diagnostics_summary(10);
+        assert_eq!(diag.idle_in_tx_alerts.len(), 1);
+        assert_eq!(diag.idle_in_tx_alerts[0].idle_duration_ms, 340);
+        assert_eq!(diag.bloat_alerts.len(), 1);
+        assert_eq!(diag.bloat_alerts[0].column_name, "payload_blob");
+        assert_eq!(diag.shadow_explain_candidates.len(), 1);
+        assert!(
+            diag.shadow_explain_candidates[0]
+                .explain_sql
+                .starts_with("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT id, payload_blob")
         );
     }
 }
