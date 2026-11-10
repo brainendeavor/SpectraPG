@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="100%" height="100%">
+  <title>SpectraPG Logo — Concept C: Spartan Geometric Elephant Crest</title>
+  <desc>Standalone-First PGv3 Wire Transaction Pooler &amp; Observability Engine</desc>
+  <rect width="1024" height="1024" fill="#000000"/>
+
+  <!-- Concept C: Spartan Geometric Elephant Crest -->
+  <g fill="#FFFFFF">
+    <polygon points="420,210 250,285 275,515 420,435" />
+    <polygon points="420,465 315,545 355,610 420,560" />
+  </g>
+  <g fill="#00F0FF">
+    <polygon points="604,210 774,285 749,515 604,435" />
+    <polygon points="604,465 709,545 669,610 604,560" />
+  </g>
+  <g fill="#2E7DFF">
+    <polygon points="440,185 505,220 505,730 440,665" />
+    <polygon points="584,185 519,220 519,730 584,665" />
+  </g>
+
+  <text x="512" y="885" text-anchor="middle" font-family="system-ui, -apple-system, 'SF Pro Display', Roboto, 'Segoe UI', sans-serif" font-weight="800" font-size="74" letter-spacing="1.5">
+    <tspan fill="#FFFFFF">SPECTRA</tspan><tspan fill="#2E7DFF">PG</tspan>
+  </text>
+</svg>

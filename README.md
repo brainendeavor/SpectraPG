@@ -1,6 +1,23 @@
 # SpectraPG
 
-**Standalone-First PGv3 Wire Transaction Pooler, Global Prepared Statement Coordinator, Off-Hot-Path Observability Tap & PostgREST Engine.**
+<p align="center">
+  <img src="assets/spectrapg_logo.svg" alt="SpectraPG Logo" width="220" />
+</p>
+
+<p align="center">
+  <strong>Standalone-First PGv3 Wire Transaction Pooler, Global Prepared Statement Coordinator, Off-Hot-Path Observability Tap &amp; PostgREST Engine</strong><br>
+  <em>Zero-touch 100% PgBouncer-compatible PostgreSQL proxy and execution appliance with progressive Spectra ecosystem correlation.</em>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-2024%20edition-orange.svg" alt="Rust Edition" /></a>
+  <a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/wire-PGv3%20%2B%20PostgREST-2E7DFF.svg" alt="PGv3 + PostgREST" /></a>
+  <a href="https://github.com/brainendeavor/SpectraGQL"><img src="https://img.shields.io/badge/gateway-SpectraGQL-00F0FF.svg" alt="SpectraGQL Companion" /></a>
+  <a href="https://github.com/brainendeavor/SpectraFlux"><img src="https://img.shields.io/badge/chassis-SpectraFlux-FF5500.svg" alt="SpectraFlux Companion" /></a>
+</p>
+
+---
 
 `SpectraPG` is a single-binary, zero-touch PostgreSQL proxy and execution engine built in Rust (Edition 2024). Any application, ORM (`Prisma`, `Kysely`, `Drizzle`, `SQLAlchemy`, `tokio-postgres`, `sqlx`, `pgx`), or CLI tool (`psql`) can point its `DATABASE_URL` at `SpectraPG` (`:6432`) as a 100% drop-in `PgBouncer` replacement—requiring **zero application code changes, zero SQL comment tags, and zero dependency on `SpectraGQL` or `SpectraFlux`**.
 

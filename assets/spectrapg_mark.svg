@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="100%" height="100%">
+  <title>SpectraPG Mark</title>
+  <desc>Spartan Split-Hexagon Database Vault Mark</desc>
+  <rect width="1024" height="1024" fill="#000000"/>
+
+  <g transform="translate(0, 62)">
+    <!-- Tier 1: Isometric Vault Crown (Crisp White #FFFFFF) -->
+    <g fill="#FFFFFF">
+      <polygon points="505,175 280,295 280,335 505,455" />
+      <polygon points="519,175 744,295 744,335 519,455" />
+    </g>
+
+    <!-- Tier 2: Multiplex Relational Platter (Electric Cyan #00F0FF) -->
+    <g fill="#00F0FF">
+      <polygon points="280,365 505,485 505,585 280,465" />
+      <polygon points="744,365 519,485 519,585 744,465" />
+    </g>
+
+    <!-- Tier 3: Primary Postgres Foundation Tier (Electric Sapphire #2E7DFF) -->
+    <g fill="#2E7DFF">
+      <polygon points="280,495 505,615 505,725 280,605" />
+      <polygon points="744,495 519,615 519,725 744,605" />
+    </g>
+  </g>
+</svg>

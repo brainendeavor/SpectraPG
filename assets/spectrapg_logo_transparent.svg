@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="100%" height="100%">
+  <title>SpectraPG Logo (Transparent)</title>
+  <desc>Standalone-First PGv3 Wire Transaction Pooler, Global Prepared Statement Coordinator &amp; PostgREST Engine</desc>
+
+  <!-- Spartan Split-Hexagon Database Vault Mark -->
+  <!-- Tier 1: Isometric Vault Crown (Crisp White #FFFFFF) -->
+  <g fill="#FFFFFF">
+    <!-- Left Crown Facet -->
+    <polygon points="505,175 280,295 280,335 505,455" />
+    <!-- Right Crown Facet -->
+    <polygon points="519,175 744,295 744,335 519,455" />
+  </g>
+
+  <!-- Tier 2: Multiplex Relational Platter (Electric Cyan #00F0FF) -->
+  <g fill="#00F0FF">
+    <!-- Left Mid Platter -->
+    <polygon points="280,365 505,485 505,585 280,465" />
+    <!-- Right Mid Platter -->
+    <polygon points="744,365 519,485 519,585 744,465" />
+  </g>
+
+  <!-- Tier 3: Primary Postgres Foundation Tier (Electric Sapphire #2E7DFF) -->
+  <g fill="#2E7DFF">
+    <!-- Left Base Platter -->
+    <polygon points="280,495 505,615 505,725 280,605" />
+    <!-- Right Base Platter -->
+    <polygon points="744,495 519,615 519,725 744,605" />
+  </g>
+
+  <!-- Wordmark matching SpectraGQL & SpectraFlux typography -->
+  <text x="512" y="885" text-anchor="middle" font-family="system-ui, -apple-system, 'SF Pro Display', Roboto, 'Segoe UI', sans-serif" font-weight="800" font-size="74" letter-spacing="1.5">
+    <tspan fill="#FFFFFF">SPECTRA</tspan><tspan fill="#2E7DFF">PG</tspan>
+  </text>
+</svg>

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="100%" height="100%">
+  <title>SpectraPG Logo — Concept A: Spartan Split-Hexagon Vault</title>
+  <desc>Standalone-First PGv3 Wire Transaction Pooler &amp; Observability Engine</desc>
+  <rect width="1024" height="1024" fill="#000000"/>
+
+  <!-- Concept A: Spartan Split-Hexagon Database Vault -->
+  <g fill="#FFFFFF">
+    <polygon points="505,175 280,295 280,335 505,455" />
+    <polygon points="519,175 744,295 744,335 519,455" />
+  </g>
+  <g fill="#00F0FF">
+    <polygon points="280,365 505,485 505,585 280,465" />
+    <polygon points="744,365 519,485 519,585 744,465" />
+  </g>
+  <g fill="#2E7DFF">
+    <polygon points="280,495 505,615 505,725 280,605" />
+    <polygon points="744,495 519,615 519,725 744,605" />
+  </g>
+
+  <text x="512" y="885" text-anchor="middle" font-family="system-ui, -apple-system, 'SF Pro Display', Roboto, 'Segoe UI', sans-serif" font-weight="800" font-size="74" letter-spacing="1.5">
+    <tspan fill="#FFFFFF">SPECTRA</tspan><tspan fill="#2E7DFF">PG</tspan>
+  </text>
+</svg>

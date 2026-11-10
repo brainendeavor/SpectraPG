@@ -215,6 +215,13 @@ pub async fn handle_admin_request(
             .body(Full::new(Bytes::from_static(ADMIN_DASHBOARD_HTML.as_bytes())))
             .unwrap()),
 
+        (Method::GET, "/favicon.svg") | (Method::GET, "/favicon.ico") => Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "image/svg+xml")
+            .header("cache-control", "public, max-age=86400")
+            .body(Full::new(Bytes::from_static(FAVICON_SVG.as_bytes())))
+            .unwrap()),
+
         (Method::GET, "/healthz") => {
             let snap = pool.metrics_snapshot();
             let body = serde_json::to_vec(&json!({
@@ -404,16 +411,21 @@ pub async fn serve_all(
     }
 }
 
-const ADMIN_DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
+pub const FAVICON_SVG: &str = include_str!("../../../assets/favicon.svg");
+
+const ADMIN_DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <title>SpectraPG — Standalone Wire Pooler & Observability Console</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="alternate icon" href="/favicon.ico" />
   <style>
-    :root { --bg: #0b0f19; --card: #131b2e; --border: #23304d; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --warn: #f59e0b; --err: #ef4444; --ok: #10b981; }
+    :root { --bg: #0b0f19; --card: #131b2e; --border: #23304d; --text: #e2e8f0; --muted: #94a3b8; --accent: #2E7DFF; --cyan: #00F0FF; --warn: #f59e0b; --err: #ef4444; --ok: #10b981; }
     body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; }
-    h1 { margin: 0 0 8px 0; font-size: 22px; display: flex; align-items: center; gap: 12px; }
-    .subtitle { color: var(--muted); font-size: 14px; margin-bottom: 24px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 24px; flex-wrap: wrap; }
+    .logo-area { display: flex; align-items: center; gap: 12px; }
+    .subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 24px; }
     .stat { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
     .stat-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
@@ -429,8 +441,35 @@ const ADMIN_DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <h1>SpectraPG <span class="badge badge-ok">Standalone Wire Pooler + Tap</span></h1>
-  <div class="subtitle">100% PgBouncer-Compatible Transaction Pooler, Global Prepared Statement Cache (SPECTRA_P_*), N+1 Detector & PostgREST Engine</div>
+  <header>
+    <div>
+      <div class="logo-area">
+        <div style="width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; background: radial-gradient(circle, rgba(46, 125, 255, 0.20) 0%, rgba(15, 23, 42, 0.95) 75%); border: 1px solid rgba(46, 125, 255, 0.45); border-radius: 10px; box-shadow: 0 0 12px rgba(46, 125, 255, 0.25), inset 0 0 8px rgba(46, 125, 255, 0.15); flex-shrink: 0; padding: 2px;">
+          <svg viewBox="0 0 1024 1024" width="34" height="34" style="filter: drop-shadow(0 0 6px rgba(46, 125, 255, 0.5));">
+            <g transform="translate(0, 62)">
+              <g fill="#FFFFFF">
+                <polygon points="505,175 280,295 280,335 505,455" />
+                <polygon points="519,175 744,295 744,335 519,455" />
+              </g>
+              <g fill="#00F0FF">
+                <polygon points="280,365 505,485 505,585 280,465" />
+                <polygon points="744,365 519,485 519,585 744,465" />
+              </g>
+              <g fill="#2E7DFF">
+                <polygon points="280,495 505,615 505,725 280,605" />
+                <polygon points="744,495 519,615 519,725 744,605" />
+              </g>
+            </g>
+          </svg>
+        </div>
+        <div style="display: flex; align-items: center; font-size: 1.25rem; font-weight: 800; letter-spacing: 0.05em; font-family: system-ui, -apple-system, sans-serif;">
+          <span style="color: #ffffff;">SPECTRA</span><span style="color: #2E7DFF; margin-left: 2px;">PG</span>
+        </div>
+        <span class="badge badge-ok">Standalone Wire Pooler + Tap</span>
+      </div>
+      <div class="subtitle">100% PgBouncer-Compatible Transaction Pooler, Global Prepared Statement Cache (SPECTRA_P_*), N+1 Detector &amp; PostgREST Engine</div>
+    </div>
+  </header>
   <div class="grid" id="stats"></div>
   <div class="panel">
     <h2>Active N+1 Query Burst Alerts</h2>
@@ -464,4 +503,4 @@ const ADMIN_DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   </script>
 </body>
 </html>
-"#;
+"##;
