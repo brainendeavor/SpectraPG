@@ -985,6 +985,7 @@ dependencies = [
  "arc-swap",
  "futures-util",
  "log",
+ "parking_lot",
  "serde",
  "serde_json",
  "spectrapg-protocol",
@@ -1017,6 +1018,7 @@ dependencies = [
  "chrono",
  "log",
  "parking_lot",
+ "ring",
  "serde",
  "serde_json",
  "spectrapg-catalog",
@@ -1066,6 +1068,7 @@ name = "spectrapg-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "bytes",
  "config",
  "env_logger",
@@ -1074,6 +1077,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "log",
+ "ring",
  "serde",
  "serde_json",
  "spectrapg-catalog",

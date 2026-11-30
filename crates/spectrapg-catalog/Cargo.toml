@@ -10,6 +10,7 @@ anyhow.workspace = true
 arc-swap.workspace = true
 futures-util.workspace = true
 log.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 spectrapg-protocol.workspace = true

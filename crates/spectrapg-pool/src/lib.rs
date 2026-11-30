@@ -13,7 +13,7 @@ use spectrapg_protocol::{
     encode_password_message, encode_ready_for_query, encode_simple_query_frame,
     encode_ssl_rejection, encode_sync_frame, encode_text_result_set, rewrite_bind_frame_stmt,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -49,6 +49,10 @@ pub struct PoolConfig {
     pub global_statement_cache: bool,
     pub max_cached_statements_per_backend: usize,
     pub admin_databases: Vec<String>,
+    /// Optional allowlist of PGv3 startup `user` names authorized to connect to this database.
+    /// Empty means any user is allowed.
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
 }
 
 impl Default for PoolConfig {
@@ -63,6 +67,7 @@ impl Default for PoolConfig {
             global_statement_cache: true,
             max_cached_statements_per_backend: 512,
             admin_databases: vec!["spectrapg".to_string(), "pgbouncer".to_string()],
+            allowed_users: Vec::new(),
         }
     }
 }
@@ -424,6 +429,20 @@ impl TransactionPool {
         self
     }
 
+    /// Injects a shared client ID counter so virtual PIDs never collide across pools in a `PoolRouter`.
+    pub fn with_shared_client_id_counter(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.next_client_id = counter;
+        self
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn client_sessions(&self) -> Vec<ClientSessionInfo> {
+        self.clients.read().values().cloned().collect()
+    }
+
     pub fn metrics_snapshot(&self) -> PoolMetricsSnapshot {
         let idle_len = self
             .idle_backends
@@ -665,6 +684,18 @@ impl TransactionPool {
             }
         };
 
+        self.handle_startup_session(client_stream, client_buf, peer_addr, startup_params)
+            .await
+    }
+
+    /// Continues a PGv3 client session after `StartupPacket` has already been parsed and routed.
+    pub async fn handle_startup_session<S: AsyncWireStream>(
+        &self,
+        mut client_stream: S,
+        mut client_buf: BytesMut,
+        peer_addr: String,
+        startup_params: HashMap<String, String>,
+    ) -> Result<()> {
         let client_id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
         let user = startup_params
             .get("user")
@@ -685,8 +716,25 @@ impl TransactionPool {
             .iter()
             .any(|d| d.eq_ignore_ascii_case(&database));
 
+        // Enforce per-database `allowed_users` allowlist when configured
+        if !is_admin_db
+            && !self.config.allowed_users.is_empty()
+            && !self.config.allowed_users.iter().any(|u| u == &user)
+        {
+            let err = encode_error_response(
+                "FATAL",
+                "28000",
+                &format!(
+                    "user \"{}\" is not authorized to access database \"{}\"",
+                    user, database
+                ),
+            );
+            let _ = client_stream.write_all(&err).await;
+            return Ok(());
+        }
+
         let v_pid = (10_000 + (client_id as i32) % 80_000).abs();
-        let v_secret = 0x5350_4700 + (client_id as i32);
+        let v_secret = generate_cancel_secret_key();
 
         // 2. Send pool-terminated AuthenticationOk + ParameterStatus + BackendKeyData + ReadyForQuery('I')
         let mut handshake = BytesMut::with_capacity(512);
@@ -1347,7 +1395,8 @@ impl TransactionPool {
 
     /// Routes a client `CancelRequest (80877102)` to the upstream PostgreSQL backend currently
     /// executing on behalf of the matching virtual `(process_id, secret_key)`.
-    pub async fn route_cancel_request(&self, virtual_pid: i32, virtual_secret: i32) {
+    /// Returns `true` if a matching client session was found in this pool.
+    pub async fn route_cancel_request(&self, virtual_pid: i32, virtual_secret: i32) -> bool {
         let matched = self
             .clients
             .read()
@@ -1369,7 +1418,9 @@ impl TransactionPool {
                     let _ = s.write_all(&pkt).await;
                 }
             }
+            return true;
         }
+        false
     }
 
     /// Executes `PgBouncer`-compatible Admin Console commands (`SHOW POOLS`, `SHOW STATS`, `SHOW CLIENTS`,
@@ -1514,6 +1565,493 @@ impl TransactionPool {
             }
             "RESUME" => {
                 self.paused.store(false, Ordering::Relaxed);
+                let mut b = BytesMut::new();
+                b.put_slice(&encode_command_complete("RESUME"));
+                b.put_slice(&encode_ready_for_query(TxState::Idle));
+                b.freeze()
+            }
+            "RELOAD" => {
+                let mut b = BytesMut::new();
+                b.put_slice(&encode_command_complete("RELOAD"));
+                b.put_slice(&encode_ready_for_query(TxState::Idle));
+                b.freeze()
+            }
+            other => {
+                let mut b = BytesMut::new();
+                b.put_slice(&encode_error_response(
+                    "ERROR",
+                    "42601",
+                    &format!("Unsupported SpectraPG admin command: {}", other),
+                ));
+                b.put_slice(&encode_ready_for_query(TxState::Idle));
+                b.freeze()
+            }
+        }
+    }
+}
+
+/// Generates a cryptographically random, non-zero 32-bit `CancelRequest` secret key
+/// so clients in one database cannot predict or forge cancel keys for another database.
+fn generate_cancel_secret_key() -> i32 {
+    let rng = ring::rand::SystemRandom::new();
+    let mut bytes = [0u8; 4];
+    if ring::rand::SecureRandom::fill(&rng, &mut bytes).is_ok() {
+        let v = i32::from_be_bytes(bytes);
+        if v != 0 {
+            return v;
+        }
+    }
+    let u = uuid::Uuid::new_v4();
+    let b = u.as_bytes();
+    let v = i32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    if v == 0 { 1 } else { v }
+}
+
+/// Aggregated + per-database pool statistics returned by `PoolRouter::metrics_snapshot()`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolRouterMetricsSnapshot {
+    pub active_clients: usize,
+    pub waiting_clients: usize,
+    pub active_backends: usize,
+    pub idle_backends: usize,
+    pub total_transactions: u64,
+    pub total_queries: u64,
+    pub total_statement_cache_hits: u64,
+    pub global_cached_statements: usize,
+    pub paused: bool,
+    pub pools: Vec<PoolMetricsSnapshot>,
+}
+
+/// Strict exact-match multi-database PGv3 router.
+///
+/// Each registered database owns an isolated `TransactionPool` (dedicated backend connections,
+/// semaphore, prepared statement cache, and `ObservabilityEngine`). There is no wildcard (`"*"`)
+/// routing and no default/fallback database: every client connection must exactly match a
+/// configured database name (or an `admin_databases` console name), otherwise it is rejected at
+/// startup with PostgreSQL `FATAL 3D000`.
+#[derive(Clone)]
+pub struct PoolRouter {
+    pools: Arc<RwLock<BTreeMap<String, Arc<TransactionPool>>>>,
+    admin_databases: Vec<String>,
+    next_client_id: Arc<AtomicU64>,
+}
+
+impl PoolRouter {
+    pub fn new(admin_databases: Vec<String>) -> Self {
+        Self {
+            pools: Arc::new(RwLock::new(BTreeMap::new())),
+            admin_databases,
+            next_client_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn shared_client_id_counter(&self) -> Arc<AtomicU64> {
+        self.next_client_id.clone()
+    }
+
+    /// Registers an isolated `TransactionPool` under an exact database alias, attaching the
+    /// router's shared client ID counter so virtual PIDs never collide across pools.
+    pub fn register_pool(
+        &self,
+        db_name: impl Into<String>,
+        pool: TransactionPool,
+    ) -> Arc<TransactionPool> {
+        let arc = Arc::new(pool.with_shared_client_id_counter(self.next_client_id.clone()));
+        self.pools.write().insert(db_name.into(), arc.clone());
+        arc
+    }
+
+    pub fn get_pool(&self, db_name: &str) -> Option<Arc<TransactionPool>> {
+        self.pools.read().get(db_name).cloned()
+    }
+
+    pub fn database_names(&self) -> Vec<String> {
+        self.pools.read().keys().cloned().collect()
+    }
+
+    pub fn metrics_snapshot(&self) -> PoolRouterMetricsSnapshot {
+        let guard = self.pools.read();
+        let mut pools = Vec::with_capacity(guard.len());
+        let mut active_clients = 0usize;
+        let mut waiting_clients = 0usize;
+        let mut active_backends = 0usize;
+        let mut idle_backends = 0usize;
+        let mut total_transactions = 0u64;
+        let mut total_queries = 0u64;
+        let mut total_statement_cache_hits = 0u64;
+        let mut global_cached_statements = 0usize;
+        let mut all_paused = !guard.is_empty();
+
+        for (alias, pool) in guard.iter() {
+            let mut snap = pool.metrics_snapshot();
+            snap.database = alias.clone();
+            active_clients += snap.active_clients;
+            waiting_clients += snap.waiting_clients;
+            active_backends += snap.active_backends;
+            idle_backends += snap.idle_backends;
+            total_transactions += snap.total_transactions;
+            total_queries += snap.total_queries;
+            total_statement_cache_hits += snap.total_statement_cache_hits;
+            global_cached_statements += snap.global_cached_statements;
+            if !snap.paused {
+                all_paused = false;
+            }
+            pools.push(snap);
+        }
+
+        PoolRouterMetricsSnapshot {
+            active_clients,
+            waiting_clients,
+            active_backends,
+            idle_backends,
+            total_transactions,
+            total_queries,
+            total_statement_cache_hits,
+            global_cached_statements,
+            paused: all_paused,
+            pools,
+        }
+    }
+
+    /// Routes a `CancelRequest` strictly to the pool owning `(virtual_pid, virtual_secret)`.
+    pub async fn route_cancel_request(&self, virtual_pid: i32, virtual_secret: i32) {
+        let pools: Vec<Arc<TransactionPool>> = self.pools.read().values().cloned().collect();
+        for pool in pools {
+            if pool.route_cancel_request(virtual_pid, virtual_secret).await {
+                return;
+            }
+        }
+    }
+
+    /// Accepts a PGv3 client stream, parses `StartupPacket`, and strictly routes by exact database name.
+    pub async fn handle_client_stream<S: AsyncWireStream>(
+        &self,
+        mut client_stream: S,
+        peer_addr: String,
+    ) -> Result<()> {
+        let mut client_buf = BytesMut::with_capacity(8192);
+
+        let startup_params = 'startup: loop {
+            while let Some(pkt) = StartupPacket::try_read(&mut client_buf)? {
+                match pkt {
+                    StartupPacket::SslRequest | StartupPacket::GssEncRequest => {
+                        client_stream.write_all(&encode_ssl_rejection()).await?;
+                    }
+                    StartupPacket::CancelRequest {
+                        process_id,
+                        secret_key,
+                    } => {
+                        self.route_cancel_request(process_id, secret_key).await;
+                        return Ok(());
+                    }
+                    StartupPacket::StartupMessage { params, .. } => {
+                        break 'startup params;
+                    }
+                }
+            }
+            let n = client_stream.read_buf(&mut client_buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+        };
+
+        let user = startup_params
+            .get("user")
+            .cloned()
+            .unwrap_or_else(|| "postgres".to_string());
+        let database = startup_params
+            .get("database")
+            .cloned()
+            .unwrap_or_else(|| user.clone());
+        let application_name = startup_params
+            .get("application_name")
+            .cloned()
+            .unwrap_or_else(|| "standalone-client".to_string());
+
+        if self
+            .admin_databases
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&database))
+        {
+            return self
+                .handle_admin_session(client_stream, client_buf, application_name)
+                .await;
+        }
+
+        if let Some(pool) = self.get_pool(&database) {
+            pool.handle_startup_session(client_stream, client_buf, peer_addr, startup_params)
+                .await
+        } else {
+            let err = encode_error_response(
+                "FATAL",
+                "3D000",
+                &format!("database \"{}\" is not configured in SpectraPG", database),
+            );
+            let _ = client_stream.write_all(&err).await;
+            Ok(())
+        }
+    }
+
+    async fn handle_admin_session<S: AsyncWireStream>(
+        &self,
+        mut client_stream: S,
+        mut client_buf: BytesMut,
+        application_name: String,
+    ) -> Result<()> {
+        let client_id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let v_pid = (10_000 + (client_id as i32) % 80_000).abs();
+        let v_secret = generate_cancel_secret_key();
+
+        let mut handshake = BytesMut::with_capacity(256);
+        handshake.put_slice(&encode_auth_ok());
+        handshake.put_slice(&encode_parameter_status("server_version", "16.0 (SpectraPG)"));
+        handshake.put_slice(&encode_parameter_status("server_encoding", "UTF8"));
+        handshake.put_slice(&encode_parameter_status("client_encoding", "UTF8"));
+        handshake.put_slice(&encode_parameter_status("application_name", &application_name));
+        handshake.put_slice(&encode_backend_key_data(v_pid, v_secret));
+        handshake.put_slice(&encode_ready_for_query(TxState::Idle));
+        client_stream.write_all(&handshake).await?;
+
+        loop {
+            while let Some(frame) = WireFrame::try_read(&mut client_buf)? {
+                match FrontendMessage::parse(&frame)? {
+                    FrontendMessage::Terminate => return Ok(()),
+                    FrontendMessage::SimpleQuery { sql } => {
+                        let cmd = match classify_sql_command(&sql) {
+                            Some(SessionCommand::AdminCommand(c)) => c,
+                            _ => sql.trim().trim_end_matches(';').to_ascii_uppercase(),
+                        };
+                        let resp = self.execute_admin_command(&cmd);
+                        client_stream.write_all(&resp).await?;
+                    }
+                    FrontendMessage::Sync => {
+                        client_stream
+                            .write_all(&encode_ready_for_query(TxState::Idle))
+                            .await?;
+                    }
+                    _ => {}
+                }
+            }
+            let n = client_stream.read_buf(&mut client_buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Executes multi-database `PgBouncer`-compatible admin console commands strictly on `admin_databases`.
+    pub fn execute_admin_command(&self, cmd: &str) -> Bytes {
+        let snap = self.metrics_snapshot();
+        let upper = cmd.to_ascii_uppercase();
+        if let Some(target) = upper.strip_prefix("PAUSE ") {
+            let db_name = cmd[cmd.len() - target.len()..].trim();
+            if let Some(pool) = self.get_pool(db_name) {
+                pool.set_paused(true);
+                let mut b = BytesMut::new();
+                b.put_slice(&encode_command_complete("PAUSE"));
+                b.put_slice(&encode_ready_for_query(TxState::Idle));
+                return b.freeze();
+            } else {
+                let mut b = BytesMut::new();
+                b.put_slice(&encode_error_response(
+                    "ERROR",
+                    "3D000",
+                    &format!("database \"{}\" is not configured in SpectraPG", db_name),
+                ));
+                b.put_slice(&encode_ready_for_query(TxState::Idle));
+                return b.freeze();
+            }
+        }
+        if let Some(target) = upper.strip_prefix("RESUME ") {
+            let db_name = cmd[cmd.len() - target.len()..].trim();
+            if let Some(pool) = self.get_pool(db_name) {
+                pool.set_paused(false);
+                let mut b = BytesMut::new();
+                b.put_slice(&encode_command_complete("RESUME"));
+                b.put_slice(&encode_ready_for_query(TxState::Idle));
+                return b.freeze();
+            } else {
+                let mut b = BytesMut::new();
+                b.put_slice(&encode_error_response(
+                    "ERROR",
+                    "3D000",
+                    &format!("database \"{}\" is not configured in SpectraPG", db_name),
+                ));
+                b.put_slice(&encode_ready_for_query(TxState::Idle));
+                return b.freeze();
+            }
+        }
+
+        match upper.as_str() {
+            "SHOW POOLS" => {
+                let rows: Vec<Vec<String>> = snap
+                    .pools
+                    .into_iter()
+                    .map(|p| {
+                        vec![
+                            p.database,
+                            p.user,
+                            p.active_clients.to_string(),
+                            p.waiting_clients.to_string(),
+                            p.active_backends.to_string(),
+                            p.idle_backends.to_string(),
+                            "0".to_string(),
+                            p.pool_mode,
+                        ]
+                    })
+                    .collect();
+                encode_text_result_set(
+                    &[
+                        "database",
+                        "user",
+                        "cl_active",
+                        "cl_waiting",
+                        "sv_active",
+                        "sv_idle",
+                        "maxwait",
+                        "pool_mode",
+                    ],
+                    &rows,
+                    "SHOW",
+                    TxState::Idle,
+                )
+            }
+            "SHOW STATS" => {
+                let rows: Vec<Vec<String>> = snap
+                    .pools
+                    .into_iter()
+                    .map(|p| {
+                        vec![
+                            p.database,
+                            p.total_transactions.to_string(),
+                            p.total_queries.to_string(),
+                            p.total_statement_cache_hits.to_string(),
+                            p.global_cached_statements.to_string(),
+                        ]
+                    })
+                    .collect();
+                encode_text_result_set(
+                    &[
+                        "database",
+                        "total_xact_count",
+                        "total_query_count",
+                        "total_stmt_cache_hits",
+                        "global_cached_stmts",
+                    ],
+                    &rows,
+                    "SHOW",
+                    TxState::Idle,
+                )
+            }
+            "SHOW CLIENTS" => {
+                let mut rows = Vec::new();
+                for pool in self.pools.read().values() {
+                    for c in pool.client_sessions() {
+                        rows.push(vec![
+                            c.client_id.to_string(),
+                            c.user,
+                            c.database,
+                            c.application_name,
+                            c.peer_addr,
+                            format!("{:?}", c.tx_state),
+                        ]);
+                    }
+                }
+                encode_text_result_set(
+                    &["client_id", "user", "database", "application_name", "addr", "state"],
+                    &rows,
+                    "SHOW",
+                    TxState::Idle,
+                )
+            }
+            "SHOW SERVERS" => {
+                let guard = self.pools.read();
+                let rows: Vec<Vec<String>> = guard
+                    .iter()
+                    .map(|(alias, pool)| {
+                        let p = pool.metrics_snapshot();
+                        vec![
+                            alias.clone(),
+                            pool.config.upstream_addr.clone(),
+                            p.active_backends.to_string(),
+                            p.idle_backends.to_string(),
+                            p.max_pool_size.to_string(),
+                        ]
+                    })
+                    .collect();
+                encode_text_result_set(
+                    &["database", "upstream_addr", "sv_active", "sv_idle", "max_pool_size"],
+                    &rows,
+                    "SHOW",
+                    TxState::Idle,
+                )
+            }
+            "SHOW DATABASES" => {
+                let guard = self.pools.read();
+                let rows: Vec<Vec<String>> = guard
+                    .iter()
+                    .map(|(alias, pool)| {
+                        let p = pool.metrics_snapshot();
+                        vec![
+                            alias.clone(),
+                            pool.config.upstream_addr.clone(),
+                            p.max_pool_size.to_string(),
+                            (p.active_backends + p.idle_backends).to_string(),
+                            if p.paused { "1" } else { "0" }.to_string(),
+                        ]
+                    })
+                    .collect();
+                encode_text_result_set(
+                    &["name", "host", "pool_size", "current_connections", "paused"],
+                    &rows,
+                    "SHOW",
+                    TxState::Idle,
+                )
+            }
+            "SHOW VERSION" => encode_text_result_set(
+                &["version"],
+                &[vec!["SpectraPG 0.1.0 (PgBouncer-Compatible Wire Pooler)".to_string()]],
+                "SHOW",
+                TxState::Idle,
+            ),
+            "SHOW CONFIG" => {
+                let dbs = self.database_names().join(",");
+                encode_text_result_set(
+                    &["key", "value", "changeable"],
+                    &[
+                        vec![
+                            "configured_databases".to_string(),
+                            dbs,
+                            "no".to_string(),
+                        ],
+                        vec![
+                            "admin_databases".to_string(),
+                            self.admin_databases.join(","),
+                            "no".to_string(),
+                        ],
+                        vec![
+                            "strict_routing".to_string(),
+                            "true".to_string(),
+                            "no".to_string(),
+                        ],
+                    ],
+                    "SHOW",
+                    TxState::Idle,
+                )
+            }
+            "PAUSE" => {
+                for pool in self.pools.read().values() {
+                    pool.set_paused(true);
+                }
+                let mut b = BytesMut::new();
+                b.put_slice(&encode_command_complete("PAUSE"));
+                b.put_slice(&encode_ready_for_query(TxState::Idle));
+                b.freeze()
+            }
+            "RESUME" => {
+                for pool in self.pools.read().values() {
+                    pool.set_paused(false);
+                }
                 let mut b = BytesMut::new();
                 b.put_slice(&encode_command_complete("RESUME"));
                 b.put_slice(&encode_ready_for_query(TxState::Idle));

@@ -5,8 +5,9 @@ use spectrapg_protocol::{
     OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8,
     OID_JSON, OID_JSONB, OID_TEXT, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_UUID, OID_VARCHAR,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use parking_lot::RwLock;
 
 /// Metadata for a PostgreSQL data type (built-in or custom enum/domain/composite).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +273,17 @@ impl CatalogCache {
     /// introspection, executes `LISTEN spectrapg_schema_reload; LISTEN pgrst;`, and hot-reloads
     /// the `CatalogCache` whenever a schema reload notification arrives.
     pub fn spawn_schema_reload_watcher(&self, upstream_url: String, default_schema: String) {
+        self.spawn_schema_reload_watcher_named("default".to_string(), upstream_url, default_schema);
+    }
+
+    /// Spawns a database-scoped background `LISTEN/NOTIFY` schema reload watcher dedicated strictly
+    /// to `db_name`, keeping each database's catalog introspection connection and snapshot isolated.
+    pub fn spawn_schema_reload_watcher_named(
+        &self,
+        db_name: String,
+        upstream_url: String,
+        default_schema: String,
+    ) {
         let cache = self.clone();
         tokio::spawn(async move {
             let Ok((client, mut conn)) =
@@ -291,10 +303,15 @@ impl CatalogCache {
             });
 
             if let Err(e) = cache.reload_from_postgres(&client, &default_schema).await {
-                log::warn!("Initial pg_catalog introspection warning: {}", e);
+                log::warn!(
+                    "[db={}] Initial pg_catalog introspection warning: {}",
+                    db_name,
+                    e
+                );
             } else {
                 log::info!(
-                    "Loaded live pg_catalog schema snapshot for schema '{}'",
+                    "[db={}] Loaded live pg_catalog schema snapshot for schema '{}'",
+                    db_name,
                     default_schema
                 );
             }
@@ -306,11 +323,12 @@ impl CatalogCache {
             while let Some(channel) = notify_rx.recv().await {
                 if Self::is_reload_notification(&channel) {
                     log::info!(
-                        "Received NOTIFY on '{}' — hot-reloading pg_catalog snapshot",
+                        "[db={}] Received NOTIFY on '{}' — hot-reloading pg_catalog snapshot",
+                        db_name,
                         channel
                     );
                     if let Err(e) = cache.reload_from_postgres(&client, &default_schema).await {
-                        log::warn!("Hot-reload pg_catalog failed: {}", e);
+                        log::warn!("[db={}] Hot-reload pg_catalog failed: {}", db_name, e);
                     }
                 }
             }
@@ -505,6 +523,43 @@ impl CatalogCache {
 
         self.store(snap);
         Ok(())
+    }
+}
+
+/// Strictly isolated per-database registry of `CatalogCache` instances.
+///
+/// Each configured database owns its own `CatalogCache` (and `ArcSwap<CatalogSnapshot>`),
+/// ensuring table schemas, foreign-key graphs, and `pg_class.oid` dictionaries never cross
+/// database boundaries. There is no default or fallback lookup; callers must specify an exact
+/// database name.
+#[derive(Clone, Default)]
+pub struct CatalogRegistry {
+    catalogs: Arc<RwLock<BTreeMap<String, CatalogCache>>>,
+}
+
+impl CatalogRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, db: impl Into<String>, cache: CatalogCache) {
+        self.catalogs.write().insert(db.into(), cache);
+    }
+
+    pub fn get(&self, db: &str) -> Option<CatalogCache> {
+        self.catalogs.read().get(db).cloned()
+    }
+
+    pub fn database_names(&self) -> Vec<String> {
+        self.catalogs.read().keys().cloned().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.catalogs.read().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.catalogs.read().is_empty()
     }
 }
 

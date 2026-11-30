@@ -165,6 +165,19 @@ pub fn classify_sql_command(sql: &str) -> Option<SessionCommand> {
         return Some(SessionCommand::AdminCommand(upper));
     }
 
+    if let Some(rest) = upper.strip_prefix("PAUSE ") {
+        let target = clean[clean.len() - rest.len()..].trim().trim_matches('"');
+        if !target.is_empty() {
+            return Some(SessionCommand::AdminCommand(format!("PAUSE {}", target)));
+        }
+    }
+    if let Some(rest) = upper.strip_prefix("RESUME ") {
+        let target = clean[clean.len() - rest.len()..].trim().trim_matches('"');
+        if !target.is_empty() {
+            return Some(SessionCommand::AdminCommand(format!("RESUME {}", target)));
+        }
+    }
+
     if let Some(after_set) = clean
         .strip_prefix("SET ")
         .or_else(|| clean.strip_prefix("set "))

@@ -11,6 +11,7 @@ bytes.workspace = true
 chrono.workspace = true
 log.workspace = true
 parking_lot.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 spectrapg-catalog.workspace = true

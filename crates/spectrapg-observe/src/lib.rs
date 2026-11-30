@@ -7,7 +7,7 @@ use spectrapg_protocol::{
     DecodedValue, FieldDescription, PgWireError, decode_bind_params, decode_wire_value,
     extract_optional_trace_tags, reconstruct_sql_with_params,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
@@ -711,6 +711,194 @@ impl ObservabilityEngine {
             total_q, total_err, cache_hits, n_plus_one, idle_tx, bloat, active_backends, idle_backends
         )
     }
+
+    /// Returns numeric counter/gauge totals for Prometheus export without exposing SQL or parameters.
+    pub fn prometheus_counters(&self) -> (u64, u64, u64, usize, usize, usize) {
+        let st = self.state.read();
+        (
+            self.total_queries.load(Ordering::Relaxed),
+            self.total_errors.load(Ordering::Relaxed),
+            self.cache_hits.load(Ordering::Relaxed),
+            st.n_plus_one_alerts.len(),
+            st.idle_in_tx_alerts.len(),
+            st.bloat_alerts.len(),
+        )
+    }
+}
+
+/// Per-database pool connection counts passed into `ObserveRegistry::render_prometheus_metrics_multi`.
+#[derive(Debug, Clone)]
+pub struct PoolPrometheusStat {
+    pub database: String,
+    pub active_backends: usize,
+    pub idle_backends: usize,
+    pub active_clients: usize,
+    pub waiting_clients: usize,
+}
+
+/// Strictly isolated per-database registry of `ObservabilityEngine` instances.
+///
+/// Every configured database owns its own `ObservabilityEngine` with completely separate query
+/// ring buffers, error snapshots, N+1 burst trackers, and `external_operations` causal value sets.
+/// There is no default or fallback lookup; callers must specify an exact database name.
+#[derive(Clone, Default)]
+pub struct ObserveRegistry {
+    engines: Arc<RwLock<BTreeMap<String, ObservabilityEngine>>>,
+}
+
+impl ObserveRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, db: impl Into<String>, engine: ObservabilityEngine) {
+        self.engines.write().insert(db.into(), engine);
+    }
+
+    pub fn get(&self, db: &str) -> Option<ObservabilityEngine> {
+        self.engines.read().get(db).cloned()
+    }
+
+    pub fn database_names(&self) -> Vec<String> {
+        self.engines.read().keys().cloned().collect()
+    }
+
+    /// Renders both aggregate counters/gauges and per-database labeled Prometheus metrics.
+    pub fn render_prometheus_metrics_multi(&self, pool_stats: &[PoolPrometheusStat]) -> String {
+        let engines_guard = self.engines.read();
+        let mut total_q = 0u64;
+        let mut total_err = 0u64;
+        let mut total_hits = 0u64;
+        let mut total_n1 = 0usize;
+        let mut total_idle_tx = 0usize;
+        let mut total_bloat = 0usize;
+
+        let mut per_db_obs = Vec::with_capacity(engines_guard.len());
+        for (db, eng) in engines_guard.iter() {
+            let (q, err, hits, n1, idle_tx, bloat) = eng.prometheus_counters();
+            total_q += q;
+            total_err += err;
+            total_hits += hits;
+            total_n1 += n1;
+            total_idle_tx += idle_tx;
+            total_bloat += bloat;
+            per_db_obs.push((db.clone(), q, err, hits, n1, idle_tx, bloat));
+        }
+        drop(engines_guard);
+
+        let total_active_backends: usize = pool_stats.iter().map(|p| p.active_backends).sum();
+        let total_idle_backends: usize = pool_stats.iter().map(|p| p.idle_backends).sum();
+
+        let mut out = format!(
+            "# HELP spectrapg_queries_total Total SQL queries observed on the PGv3 wire\n\
+             # TYPE spectrapg_queries_total counter\n\
+             spectrapg_queries_total {}\n\
+             # HELP spectrapg_query_errors_total Total PostgreSQL ErrorResponse frames observed\n\
+             # TYPE spectrapg_query_errors_total counter\n\
+             spectrapg_query_errors_total {}\n\
+             # HELP spectrapg_statement_cache_hits_total Global prepared statement cache hits (SPECTRA_P_*)\n\
+             # TYPE spectrapg_statement_cache_hits_total counter\n\
+             spectrapg_statement_cache_hits_total {}\n\
+             # HELP spectrapg_n_plus_one_alerts_total Detected N+1 query bursts\n\
+             # TYPE spectrapg_n_plus_one_alerts_total gauge\n\
+             spectrapg_n_plus_one_alerts_total {}\n\
+             # HELP spectrapg_idle_in_tx_alerts_total Detected idle-in-transaction bottlenecks\n\
+             # TYPE spectrapg_idle_in_tx_alerts_total gauge\n\
+             spectrapg_idle_in_tx_alerts_total {}\n\
+             # HELP spectrapg_bloat_alerts_total Detected column payload bloat alerts\n\
+             # TYPE spectrapg_bloat_alerts_total gauge\n\
+             spectrapg_bloat_alerts_total {}\n\
+             # HELP spectrapg_active_backends Currently checked-out PostgreSQL backend connections\n\
+             # TYPE spectrapg_active_backends gauge\n\
+             spectrapg_active_backends {}\n\
+             # HELP spectrapg_idle_backends Currently idle PostgreSQL backend connections\n\
+             # TYPE spectrapg_idle_backends gauge\n\
+             spectrapg_idle_backends {}\n",
+            total_q,
+            total_err,
+            total_hits,
+            total_n1,
+            total_idle_tx,
+            total_bloat,
+            total_active_backends,
+            total_idle_backends
+        );
+
+        if !per_db_obs.is_empty() {
+            out.push_str("# HELP spectrapg_pool_queries_total Per-database SQL queries observed\n");
+            out.push_str("# TYPE spectrapg_pool_queries_total counter\n");
+            for (db, q, _, _, _, _, _) in &per_db_obs {
+                out.push_str(&format!(
+                    "spectrapg_pool_queries_total{{database=\"{}\"}} {}\n",
+                    escape_prom_label(db),
+                    q
+                ));
+            }
+            out.push_str("# HELP spectrapg_pool_query_errors_total Per-database PostgreSQL ErrorResponse frames\n");
+            out.push_str("# TYPE spectrapg_pool_query_errors_total counter\n");
+            for (db, _, err, _, _, _, _) in &per_db_obs {
+                out.push_str(&format!(
+                    "spectrapg_pool_query_errors_total{{database=\"{}\"}} {}\n",
+                    escape_prom_label(db),
+                    err
+                ));
+            }
+            out.push_str("# HELP spectrapg_pool_statement_cache_hits_total Per-database prepared statement cache hits\n");
+            out.push_str("# TYPE spectrapg_pool_statement_cache_hits_total counter\n");
+            for (db, _, _, hits, _, _, _) in &per_db_obs {
+                out.push_str(&format!(
+                    "spectrapg_pool_statement_cache_hits_total{{database=\"{}\"}} {}\n",
+                    escape_prom_label(db),
+                    hits
+                ));
+            }
+        }
+
+        if !pool_stats.is_empty() {
+            out.push_str("# HELP spectrapg_pool_active_backends Per-database active PostgreSQL backend connections\n");
+            out.push_str("# TYPE spectrapg_pool_active_backends gauge\n");
+            for p in pool_stats {
+                out.push_str(&format!(
+                    "spectrapg_pool_active_backends{{database=\"{}\"}} {}\n",
+                    escape_prom_label(&p.database),
+                    p.active_backends
+                ));
+            }
+            out.push_str("# HELP spectrapg_pool_idle_backends Per-database idle PostgreSQL backend connections\n");
+            out.push_str("# TYPE spectrapg_pool_idle_backends gauge\n");
+            for p in pool_stats {
+                out.push_str(&format!(
+                    "spectrapg_pool_idle_backends{{database=\"{}\"}} {}\n",
+                    escape_prom_label(&p.database),
+                    p.idle_backends
+                ));
+            }
+            out.push_str("# HELP spectrapg_pool_active_clients Per-database connected PGv3 clients\n");
+            out.push_str("# TYPE spectrapg_pool_active_clients gauge\n");
+            for p in pool_stats {
+                out.push_str(&format!(
+                    "spectrapg_pool_active_clients{{database=\"{}\"}} {}\n",
+                    escape_prom_label(&p.database),
+                    p.active_clients
+                ));
+            }
+            out.push_str("# HELP spectrapg_pool_waiting_clients Per-database clients waiting for a backend\n");
+            out.push_str("# TYPE spectrapg_pool_waiting_clients gauge\n");
+            for p in pool_stats {
+                out.push_str(&format!(
+                    "spectrapg_pool_waiting_clients{{database=\"{}\"}} {}\n",
+                    escape_prom_label(&p.database),
+                    p.waiting_clients
+                ));
+            }
+        }
+
+        out
+    }
+}
+
+fn escape_prom_label(val: &str) -> String {
+    val.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn build_batch_recommendation(sql: &str) -> String {
