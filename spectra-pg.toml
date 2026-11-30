@@ -12,13 +12,31 @@ rest_addr = "0.0.0.0:3000"
 enable_rest = true
 
 [upstream]
-# Target PostgreSQL connection URL
+# Target PostgreSQL connection URL (used when [databases] is not configured)
 url = "postgresql://postgres:postgres@127.0.0.1:5432/postgres"
-# Physical backend connections maintained in the transaction pool
+# Physical backend connections maintained per database transaction pool
 pool_size = 20
 min_idle = 2
 connect_timeout_ms = 5000
 idle_timeout_secs = 300
+
+# Optional: Strict multi-database upstreams (isolated pools, statement caches, catalogs,
+# observability engines, and PostgREST JWT/RLS settings per database).
+# Wildcard ("*") names and fallback defaults are forbidden; every database must be explicit.
+#
+# [databases.app_primary]
+# url = "postgresql://user:pass@127.0.0.1:5432/app_primary"
+# pool_size = 20
+# pool_mode = "transaction"
+# allowed_users = ["user"]
+# db_schema = "public"
+# jwt_secret = ""
+# enable_rest = true
+#
+# [databases.app_analytics]
+# url = "postgresql://user:pass@127.0.0.1:5432/app_analytics"
+# pool_size = 10
+# enable_rest = false
 
 [pool]
 # Pooling mode: "transaction" (default, multiplexes on ReadyForQuery 'I') or "session"

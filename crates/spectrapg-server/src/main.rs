@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
-use spectrapg_catalog::CatalogCache;
-use spectrapg_observe::ObservabilityEngine;
-use spectrapg_pool::TransactionPool;
-use spectrapg_server::{SpectraPgConfig, serve_all};
+use spectrapg_catalog::{CatalogCache, CatalogRegistry};
+use spectrapg_observe::{ObservabilityEngine, ObserveRegistry};
+use spectrapg_pool::{PoolRouter, TransactionPool};
+use spectrapg_rest::RestDatabaseTarget;
+use spectrapg_server::{SpectraPgConfig, serve_all_routed};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
@@ -17,13 +19,14 @@ async fn main() -> Result<()> {
              USAGE:\n  \
                spectrapg [OPTIONS]\n\n\
              OPTIONS:\n  \
-               -c, --config <PATH>      Path to spectra-pg.toml (default: spectra-pg.toml if present)\n  \
-               -u, --upstream <URL>     Upstream PostgreSQL URL (or DATABASE_URL / SPECTRA_PG__UPSTREAM__URL)\n  \
-               -l, --listen <ADDR>      PGv3 wire listen address (default: 0.0.0.0:6432)\n  \
-               --admin <ADDR>           Built-in Admin UI & Prometheus API address (default: 0.0.0.0:6433)\n  \
-               --rest <ADDR>            PostgREST HTTP CRUD & RPC address (default: 0.0.0.0:3000)\n  \
-               --pool-size <N>          Maximum physical PostgreSQL backend connections (default: 20)\n  \
-               --no-rest                Disable the PostgREST HTTP endpoint",
+               -c, --config <PATH>            Path to spectra-pg.toml (default: spectra-pg.toml if present)\n  \
+               -u, --upstream <URL>           Single upstream PostgreSQL URL (or DATABASE_URL / SPECTRA_PG__UPSTREAM__URL)\n  \
+               -d, --database <NAME=URL|URL>  Explicit isolated database upstream (repeatable; or SPECTRA_PG__DATABASES__<NAME>__URL)\n  \
+               -l, --listen <ADDR>            PGv3 wire listen address (default: 0.0.0.0:6432)\n  \
+               --admin <ADDR>                 Built-in Admin UI & Prometheus API address (default: 0.0.0.0:6433)\n  \
+               --rest <ADDR>                  PostgREST HTTP CRUD & RPC address (default: 0.0.0.0:3000)\n  \
+               --pool-size <N>                Default max physical backend connections per database (default: 20)\n  \
+               --no-rest                      Disable the PostgREST HTTP endpoint",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -35,16 +38,44 @@ async fn main() -> Result<()> {
         .map(|w| w[1].as_str());
 
     let cfg = SpectraPgConfig::load(config_path, &args)?;
-    let pool_cfg = cfg.build_pool_config()?;
+    let resolved_dbs = cfg.resolve_databases()?;
 
-    let catalog = CatalogCache::default();
-    let observe = ObservabilityEngine::new(cfg.observability.clone())
-        .with_catalog(catalog.clone())
-        .spawn_background_worker();
-    let pool = Arc::new(TransactionPool::new(pool_cfg.clone(), observe.clone()));
+    let router = Arc::new(PoolRouter::new(cfg.pool.admin_databases.clone()));
+    let catalog_registry = CatalogRegistry::new();
+    let observe_registry = ObserveRegistry::new();
+    let mut rest_targets = BTreeMap::new();
+    let mut summary_entries = Vec::with_capacity(resolved_dbs.len());
 
-    // Attempt initial non-blocking catalog introspection + LISTEN/NOTIFY watcher if upstream is reachable
-    catalog.spawn_schema_reload_watcher(cfg.upstream.url.clone(), cfg.rest.db_schema.clone());
+    // Instantiate a completely isolated vertical slice per configured database
+    for db in resolved_dbs {
+        let catalog = CatalogCache::default();
+        catalog.spawn_schema_reload_watcher_named(
+            db.name.clone(),
+            db.url.clone(),
+            db.rest_config.db_schema.clone(),
+        );
+
+        let observe = ObservabilityEngine::new(cfg.observability.clone())
+            .with_catalog(catalog.clone())
+            .spawn_background_worker();
+
+        let upstream_addr = db.pool_config.upstream_addr.clone();
+        let pool = TransactionPool::new(db.pool_config, observe.clone());
+        let pool_arc = router.register_pool(db.name.clone(), pool);
+
+        catalog_registry.insert(db.name.clone(), catalog.clone());
+        observe_registry.insert(db.name.clone(), observe);
+        rest_targets.insert(
+            db.name.clone(),
+            RestDatabaseTarget {
+                pool: pool_arc,
+                catalog,
+                config: Arc::new(db.rest_config),
+                enabled: db.enable_rest,
+            },
+        );
+        summary_entries.push(format!("{}={}", db.name, upstream_addr));
+    }
 
     let wire_listener = TcpListener::bind(&cfg.server.listen_addr)
         .await
@@ -53,7 +84,8 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("Failed to bind Admin HTTP listener on {}", cfg.server.admin_addr))?;
 
-    let rest_listener = if cfg.server.enable_rest {
+    let any_rest_enabled = rest_targets.values().any(|t| t.enabled);
+    let rest_listener = if cfg.server.enable_rest && any_rest_enabled {
         Some(
             TcpListener::bind(&cfg.server.rest_addr)
                 .await
@@ -66,25 +98,25 @@ async fn main() -> Result<()> {
     };
 
     log::info!(
-        "SpectraPG listening: PGv3 Wire={} | Admin UI & Metrics=http://{} | PostgREST={} -> Upstream={}",
+        "SpectraPG listening: PGv3 Wire={} | Admin UI & Metrics=http://{} | PostgREST={} | Isolated Databases=[{}]",
         cfg.server.listen_addr,
         cfg.server.admin_addr,
-        if cfg.server.enable_rest {
+        if rest_listener.is_some() {
             &cfg.server.rest_addr
         } else {
             "disabled"
         },
-        pool_cfg.upstream_addr
+        summary_entries.join(", ")
     );
 
-    serve_all(
+    serve_all_routed(
         wire_listener,
         admin_listener,
         rest_listener,
-        pool,
-        observe,
-        catalog,
-        Arc::new(cfg.rest),
+        router,
+        observe_registry,
+        catalog_registry,
+        Arc::new(rest_targets),
     )
     .await
 }
