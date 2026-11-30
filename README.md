@@ -82,6 +82,7 @@ Or configure via [`spectra-pg.toml`](file:///Users/bmo/code/SpectraPG/spectra-pg
 ## Documentation
 
 - [Architecture Overview](file:///Users/bmo/code/SpectraPG/docs/architecture.md)
+- [Multi-Database Upstreams & Strict Isolation Strategy](file:///Users/bmo/code/SpectraPG/docs/multi-database-isolation.md)
 - [PGv3 Wire Protocol & Global Statement Pooling](file:///Users/bmo/code/SpectraPG/docs/wire-protocol-and-pooling.md)
 - [PostgREST Automated CRUD & RPC Layer](file:///Users/bmo/code/SpectraPG/docs/postgrest-crud-api.md)
 - [Spectra Ecosystem Progressive Integration (`SpectraGQL` & `SpectraFlux`)](file:///Users/bmo/code/SpectraPG/docs/spectra-ecosystem-integration.md)

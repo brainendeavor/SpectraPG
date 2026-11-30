@@ -16,3 +16,7 @@
 2. **Cold Path (`spectrapg-observe`)**:
    - Receives `O(1)` reference-counted `Bytes` slices of parameter values and `DataRow` columns.
    - Asynchronously decodes binary/text `$1..$N` parameters, tracks N+1 query bursts, reconstructs SQL on `ErrorResponse ('E')`, and correlates traces.
+
+## Multi-Database Strict Isolation
+
+When serving multiple PostgreSQL databases from a single `SpectraPG` process, every configured database is instantiated as an isolated vertical slice (dedicated `TransactionPool`, `SPECTRA_P_*` cache, `CatalogCache`, `ObservabilityEngine`, and `RestConfig`) with strict exact-match routing and zero wildcard or fallback behavior. See [Multi-Database Upstreams & Strict Isolation Strategy](multi-database-isolation.md) for the full security model and code references.
