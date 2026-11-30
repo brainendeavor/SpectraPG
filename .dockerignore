@@ -1,0 +1,8 @@
+.git
+.gitignore
+target
+docs
+assets/archive
+scripts
+README.md
+*.log
