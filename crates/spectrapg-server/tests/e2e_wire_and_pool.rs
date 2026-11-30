@@ -1,15 +1,20 @@
 use bytes::{BufMut, BytesMut};
 use serde_json::Value;
-use spectrapg_catalog::{CatalogCache, CatalogSnapshot, ColumnSchema, ForeignKeyEdge, TableSchema};
-use spectrapg_observe::{ObservabilityEngine, ObserveConfig};
-use spectrapg_pool::{AsyncWireStream, BackendConnector, PoolConfig, TransactionPool};
+use spectrapg_catalog::{
+    CatalogCache, CatalogRegistry, CatalogSnapshot, ColumnSchema, ForeignKeyEdge, TableSchema,
+};
+use spectrapg_observe::{ObservabilityEngine, ObserveConfig, ObserveRegistry};
+use spectrapg_pool::{AsyncWireStream, BackendConnector, PoolConfig, PoolRouter, TransactionPool};
 use spectrapg_protocol::{
     FrontendMessage, OID_INT8, OID_TEXT, StartupPacket, TxState, WireFrame, encode_auth_ok,
     encode_backend_key_data, encode_bind_complete, encode_command_complete, encode_parameter_status,
     encode_parse_complete, encode_ready_for_query, encode_text_result_set,
 };
-use spectrapg_rest::{RestConfig, handle_rest_request};
-use spectrapg_server::handle_admin_request;
+use spectrapg_rest::{
+    RestConfig, RestDatabaseTarget, handle_rest_request, handle_rest_request_routed,
+};
+use spectrapg_server::{handle_admin_request, handle_admin_request_routed};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -733,4 +738,396 @@ async fn test_e2e_ecosystem_correlation_registration_and_fk_chaining_over_http_a
         assert_eq!(corr.service, "SpectraGQL");
         assert_eq!(corr.match_method, "causal_value_fingerprint");
     }
+}
+
+async fn connect_tokio_postgres_to_router(
+    router: Arc<PoolRouter>,
+    user: &str,
+    db: &str,
+    app_name: &str,
+) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
+    let (client_io, proxy_io): (DuplexStream, DuplexStream) = tokio::io::duplex(65_536);
+    let router_clone = router.clone();
+    let peer = format!("duplex:{}", app_name);
+    tokio::spawn(async move {
+        let _ = router_clone.handle_client_stream(proxy_io, peer).await;
+    });
+
+    let mut pg_cfg = tokio_postgres::Config::new();
+    pg_cfg.user(user);
+    pg_cfg.dbname(db);
+    pg_cfg.application_name(app_name);
+
+    let (client, connection) = pg_cfg.connect_raw(client_io, tokio_postgres::NoTls).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(client)
+}
+
+#[tokio::test]
+async fn test_e2e_multi_database_strict_wire_cache_and_observability_isolation() {
+    let (conn_a, backend_conns_a, backend_parses_a, _) = create_mock_postgres_connector();
+    let (conn_b, backend_conns_b, backend_parses_b, _) = create_mock_postgres_connector();
+
+    let cat_a = build_test_catalog();
+    let cat_b = build_test_catalog();
+    let obs_a = ObservabilityEngine::new(ObserveConfig::default()).with_catalog(cat_a.clone());
+    let obs_b = ObservabilityEngine::new(ObserveConfig::default()).with_catalog(cat_b.clone());
+
+    let router = Arc::new(PoolRouter::new(vec![
+        "spectrapg".to_string(),
+        "pgbouncer".to_string(),
+    ]));
+
+    let pool_a = TransactionPool::new(
+        PoolConfig {
+            upstream_database: "db_a".to_string(),
+            pool_size: 2,
+            allowed_users: vec!["svc_a".to_string()],
+            ..Default::default()
+        },
+        obs_a.clone(),
+    )
+    .with_custom_connector(conn_a);
+
+    let pool_b = TransactionPool::new(
+        PoolConfig {
+            upstream_database: "db_b".to_string(),
+            pool_size: 2,
+            allowed_users: vec!["svc_b".to_string()],
+            ..Default::default()
+        },
+        obs_b.clone(),
+    )
+    .with_custom_connector(conn_b);
+
+    router.register_pool("db_a", pool_a);
+    router.register_pool("db_b", pool_b);
+
+    // 1. Strict allowlist: unknown database must be rejected with PGv3 FATAL 3D000
+    let err_unknown = connect_tokio_postgres_to_router(router.clone(), "svc_a", "db_unknown", "probe")
+        .await
+        .expect_err("Expected unconfigured database to be rejected");
+    assert_eq!(
+        err_unknown.code().map(|c| c.code()),
+        Some("3D000"),
+        "Expected SQLSTATE 3D000 for unconfigured database, got: {}",
+        err_unknown
+    );
+
+    // 2. Per-DB allowed_users isolation: svc_b must be rejected on db_a with FATAL 28000
+    let err_unauth = connect_tokio_postgres_to_router(router.clone(), "svc_b", "db_a", "cross-user")
+        .await
+        .expect_err("Expected unauthorized user on db_a to be rejected");
+    assert_eq!(
+        err_unauth.code().map(|c| c.code()),
+        Some("28000"),
+        "Expected SQLSTATE 28000 for unauthorized user, got: {}",
+        err_unauth
+    );
+
+    // 3. Connect authorized clients to db_a and db_b
+    let client_a = connect_tokio_postgres_to_router(router.clone(), "svc_a", "db_a", "app-a")
+        .await
+        .expect("db_a connection");
+    let client_b = connect_tokio_postgres_to_router(router.clone(), "svc_b", "db_b", "app-b")
+        .await
+        .expect("db_b connection");
+
+    // Register causal correlation ONLY in db_a for scalar "ord-500"
+    obs_a.register_external_operation(
+        "trace-a-only",
+        "OpOnlyInA",
+        "SpectraGQL",
+        vec!["ord-500".to_string()],
+    );
+
+    // Execute identical prepared SQL on both db_a and db_b
+    let stmt_a = client_a
+        .prepare_typed(
+            "SELECT user_id FROM orders WHERE code = $1",
+            &[tokio_postgres::types::Type::TEXT],
+        )
+        .await
+        .unwrap();
+    let _ = client_a.query(&stmt_a, &[&"ord-500"]).await.unwrap();
+
+    let stmt_b = client_b
+        .prepare_typed(
+            "SELECT user_id FROM orders WHERE code = $1",
+            &[tokio_postgres::types::Type::TEXT],
+        )
+        .await
+        .unwrap();
+    let _ = client_b.query(&stmt_b, &[&"ord-500"]).await.unwrap();
+
+    // 4. Verify strict physical backend & prepared statement cache isolation (1 parse per DB, never shared)
+    assert_eq!(backend_conns_a.load(Ordering::SeqCst), 1);
+    assert_eq!(backend_conns_b.load(Ordering::SeqCst), 1);
+    assert_eq!(backend_parses_a.load(Ordering::SeqCst), 1);
+    assert_eq!(backend_parses_b.load(Ordering::SeqCst), 1);
+
+    // 5. Verify strict observability & causal correlation isolation
+    let diag_a = obs_a.diagnostics_summary(10);
+    let diag_b = obs_b.diagnostics_summary(10);
+    assert_eq!(diag_a.recent_queries.len(), 1);
+    assert_eq!(diag_b.recent_queries.len(), 1);
+    assert_eq!(diag_a.recent_queries[0].database, "db_a");
+    assert_eq!(diag_b.recent_queries[0].database, "db_b");
+    assert_eq!(
+        diag_a.recent_queries[0]
+            .correlation
+            .as_ref()
+            .map(|c| c.trace_id.as_str()),
+        Some("trace-a-only")
+    );
+    assert!(
+        diag_b.recent_queries[0].correlation.is_none(),
+        "Causal operation registered in db_a must NEVER contaminate db_b"
+    );
+
+    // 6. Verify router-level admin console (`spectrapg` DB): SHOW POOLS & per-DB PAUSE/RESUME
+    let admin = connect_tokio_postgres_to_router(router.clone(), "admin", "spectrapg", "psql")
+        .await
+        .expect("admin console connection");
+    let pools_rows = admin.simple_query("SHOW POOLS").await.unwrap();
+    // 1 RowDescription + 2 DataRows (db_a, db_b) + CommandComplete
+    assert!(pools_rows.len() >= 3);
+
+    admin.simple_query("PAUSE db_a").await.unwrap();
+    let snap = router.metrics_snapshot();
+    assert!(snap.pools.iter().find(|p| p.database == "db_a").unwrap().paused);
+    assert!(!snap.pools.iter().find(|p| p.database == "db_b").unwrap().paused);
+
+    admin.simple_query("RESUME db_a").await.unwrap();
+    let snap2 = router.metrics_snapshot();
+    assert!(!snap2.pools.iter().find(|p| p.database == "db_a").unwrap().paused);
+}
+
+#[tokio::test]
+async fn test_e2e_multi_database_strict_rest_and_admin_http_isolation() {
+    use base64::Engine;
+
+    let (conn_a, _, _, queries_a) = create_mock_postgres_connector();
+    let (conn_b, _, _, queries_b) = create_mock_postgres_connector();
+
+    let cat_a = build_test_catalog();
+    let cat_b = build_test_catalog();
+    let obs_a = ObservabilityEngine::new(ObserveConfig::default()).with_catalog(cat_a.clone());
+    let obs_b = ObservabilityEngine::new(ObserveConfig::default()).with_catalog(cat_b.clone());
+
+    let router = Arc::new(PoolRouter::new(vec!["spectrapg".to_string()]));
+    let pool_a = router.register_pool(
+        "db_a",
+        TransactionPool::new(
+            PoolConfig {
+                upstream_database: "db_a".to_string(),
+                pool_size: 1,
+                ..Default::default()
+            },
+            obs_a.clone(),
+        )
+        .with_custom_connector(conn_a),
+    );
+    let pool_b = router.register_pool(
+        "db_b",
+        TransactionPool::new(
+            PoolConfig {
+                upstream_database: "db_b".to_string(),
+                pool_size: 1,
+                ..Default::default()
+            },
+            obs_b.clone(),
+        )
+        .with_custom_connector(conn_b),
+    );
+
+    let cat_reg = CatalogRegistry::new();
+    cat_reg.insert("db_a", cat_a.clone());
+    cat_reg.insert("db_b", cat_b.clone());
+
+    let obs_reg = ObserveRegistry::new();
+    obs_reg.insert("db_a", obs_a);
+    obs_reg.insert("db_b", obs_b);
+
+    let mut targets = BTreeMap::new();
+    targets.insert(
+        "db_a".to_string(),
+        RestDatabaseTarget {
+            pool: pool_a,
+            catalog: cat_a,
+            config: Arc::new(RestConfig {
+                db_schema: "public".to_string(),
+                max_rows: 1000,
+                anon_role: String::new(),
+                jwt_secret: "secret-only-for-a".to_string(),
+            }),
+            enabled: true,
+        },
+    );
+    targets.insert(
+        "db_b".to_string(),
+        RestDatabaseTarget {
+            pool: pool_b.clone(),
+            catalog: cat_b.clone(),
+            config: Arc::new(RestConfig {
+                db_schema: "public".to_string(),
+                max_rows: 1000,
+                anon_role: String::new(),
+                jwt_secret: "secret-only-for-b".to_string(),
+            }),
+            enabled: true,
+        },
+    );
+    targets.insert(
+        "db_rest_off".to_string(),
+        RestDatabaseTarget {
+            pool: pool_b,
+            catalog: cat_b,
+            config: Arc::new(RestConfig::default()),
+            enabled: false,
+        },
+    );
+    let targets = Arc::new(targets);
+
+    async fn send_routed_rest(
+        targets: Arc<BTreeMap<String, RestDatabaseTarget>>,
+        raw_http: &str,
+    ) -> String {
+        let (mut client_io, server_io) = tokio::io::duplex(65_536);
+        tokio::spawn(async move {
+            let io = hyper_util::rt::TokioIo::new(server_io);
+            let svc = hyper::service::service_fn(move |req| {
+                handle_rest_request_routed(req, targets.clone())
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .await;
+        });
+        client_io.write_all(raw_http.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        client_io.read_to_string(&mut resp).await.unwrap();
+        resp
+    }
+
+    // Helper to sign HS256 JWT
+    fn sign_hs256_jwt(payload_json: &str, secret: &str) -> String {
+        let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_json);
+        let signing_input = format!("{}.{}", hdr, pay);
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+        let tag = ring::hmac::sign(&key, signing_input.as_bytes());
+        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag.as_ref());
+        format!("{}.{}", signing_input, sig)
+    }
+
+    // 1. Unscoped PostgREST request MUST return 400 Bad Request (no default/fallback)
+    let r_unscoped = send_routed_rest(
+        targets.clone(),
+        "GET /orders HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r_unscoped.starts_with("HTTP/1.1 400 Bad Request"));
+
+    // 2. Disabled REST DB and unknown DB return 404 Not Found
+    let r_off = send_routed_rest(
+        targets.clone(),
+        "GET /db/db_rest_off/orders HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r_off.starts_with("HTTP/1.1 404 Not Found"));
+
+    let r_unknown = send_routed_rest(
+        targets.clone(),
+        "GET /db/nope/orders HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r_unknown.starts_with("HTTP/1.1 404 Not Found"));
+
+    // 3. JWT signed with db_a's secret succeeds on /db/db_a/orders and is REJECTED (401) on db_b!
+    let jwt_a = sign_hs256_jwt(r#"{"role":"tenant_a"}"#, "secret-only-for-a");
+    let req_a_ok = format!(
+        "GET /db/db_a/orders HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        jwt_a
+    );
+    let resp_a_ok = send_routed_rest(targets.clone(), &req_a_ok).await;
+    assert!(resp_a_ok.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(queries_a.lock().unwrap().len(), 1);
+    assert_eq!(queries_b.lock().unwrap().len(), 0);
+
+    let req_cross_jwt = format!(
+        "GET /orders HTTP/1.1\r\nHost: localhost\r\nX-Spectra-Database: db_b\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        jwt_a
+    );
+    let resp_cross_jwt = send_routed_rest(targets.clone(), &req_cross_jwt).await;
+    assert!(
+        resp_cross_jwt.starts_with("HTTP/1.1 401 Unauthorized"),
+        "JWT signed for db_a must be rejected on db_b, got: {}",
+        resp_cross_jwt
+    );
+    assert_eq!(queries_b.lock().unwrap().len(), 0);
+
+    // 4. Valid JWT for db_b via X-Spectra-Database header routes strictly to db_b
+    let jwt_b = sign_hs256_jwt(r#"{"role":"tenant_b"}"#, "secret-only-for-b");
+    let req_b_ok = format!(
+        "GET /orders HTTP/1.1\r\nHost: localhost\r\nX-Spectra-Database: db_b\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        jwt_b
+    );
+    let resp_b_ok = send_routed_rest(targets, &req_b_ok).await;
+    assert!(resp_b_ok.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(queries_b.lock().unwrap().len(), 1);
+
+    // 5. Strict Admin HTTP API (:6433): unscoped /api/v1/diagnostics & /api/v1/catalog return 400
+    async fn send_routed_admin(
+        router: Arc<PoolRouter>,
+        obs_reg: ObserveRegistry,
+        cat_reg: CatalogRegistry,
+        raw_http: &str,
+    ) -> String {
+        let (mut client_io, server_io) = tokio::io::duplex(65_536);
+        tokio::spawn(async move {
+            let io = hyper_util::rt::TokioIo::new(server_io);
+            let svc = hyper::service::service_fn(move |req| {
+                handle_admin_request_routed(req, router.clone(), obs_reg.clone(), cat_reg.clone())
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .await;
+        });
+        client_io.write_all(raw_http.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        client_io.read_to_string(&mut resp).await.unwrap();
+        resp
+    }
+
+    let adm_unscoped = send_routed_admin(
+        router.clone(),
+        obs_reg.clone(),
+        cat_reg.clone(),
+        "GET /api/v1/diagnostics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(adm_unscoped.starts_with("HTTP/1.1 400 Bad Request"));
+
+    let adm_scoped_a = send_routed_admin(
+        router.clone(),
+        obs_reg.clone(),
+        cat_reg.clone(),
+        "GET /api/v1/diagnostics?db=db_a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(adm_scoped_a.starts_with("HTTP/1.1 200 OK"));
+
+    let adm_metrics = send_routed_admin(
+        router,
+        obs_reg,
+        cat_reg,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(adm_metrics.starts_with("HTTP/1.1 200 OK"));
+    assert!(adm_metrics.contains("spectrapg_pool_queries_total{database=\"db_a\"}"));
+    assert!(adm_metrics.contains("spectrapg_pool_queries_total{database=\"db_b\"}"));
 }
