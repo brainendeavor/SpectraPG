@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spectrapg_catalog::{CatalogCache, CatalogSnapshot, JoinCardinality, TableSchema};
 use spectrapg_pool::TransactionPool;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -689,17 +690,124 @@ pub fn generate_openapi_spec(catalog: &CatalogSnapshot) -> Value {
     })
 }
 
-/// Handles an incoming HTTP request on the `:3000` PostgREST endpoint.
+/// Isolated PostgREST target for a single configured database.
+///
+/// Each database carries its own `TransactionPool`, `CatalogCache`, and `RestConfig`
+/// (`jwt_secret`, `anon_role`, `db_schema`, `max_rows`), ensuring zero shared auth or schema state.
+#[derive(Clone)]
+pub struct RestDatabaseTarget {
+    pub pool: Arc<TransactionPool>,
+    pub catalog: CatalogCache,
+    pub config: Arc<RestConfig>,
+    pub enabled: bool,
+}
+
+/// Strict multi-database PostgREST handler on `:3000`.
+///
+/// There is no default database and no `/<table>` fallback. Every request MUST explicitly identify
+/// its target database via either:
+/// - Path prefix `/db/<name>/...` (e.g. `GET /db/db_a/orders`, `POST /db/db_a/rpc/fn`, `GET /db/db_a/openapi.json`), or
+/// - Header `X-Spectra-Database: <name>`.
+///
+/// Missing database selection returns `400 Bad Request`; unknown databases or databases with
+/// `enable_rest = false` return `404 Not Found`.
+pub async fn handle_rest_request_routed(
+    req: Request<hyper::body::Incoming>,
+    targets: Arc<BTreeMap<String, RestDatabaseTarget>>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let raw_path = req.uri().path().trim_matches('/').to_string();
+    let header_db = req
+        .headers()
+        .get("x-spectra-database")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (db_name, inner_path) = if let Some(after_db) = raw_path.strip_prefix("db/") {
+        let (db_seg, rest) = after_db.split_once('/').unwrap_or((after_db, ""));
+        if db_seg.is_empty() {
+            return Ok(error_json_response(
+                StatusCode::BAD_REQUEST,
+                "Explicit database name required in /db/<name>/... path",
+            ));
+        }
+        (db_seg.to_string(), rest.trim_matches('/').to_string())
+    } else if raw_path == "db" {
+        return Ok(error_json_response(
+            StatusCode::BAD_REQUEST,
+            "Explicit database name required in /db/<name>/... path",
+        ));
+    } else if let Some(hdb) = header_db {
+        (hdb, raw_path)
+    } else {
+        return Ok(error_json_response(
+            StatusCode::BAD_REQUEST,
+            "Explicit database required via /db/<name>/... path prefix or X-Spectra-Database header",
+        ));
+    };
+
+    let Some(target) = targets.get(&db_name) else {
+        return Ok(error_json_response(
+            StatusCode::NOT_FOUND,
+            &format!("Database '{}' is not configured", db_name),
+        ));
+    };
+
+    if !target.enabled {
+        return Ok(error_json_response(
+            StatusCode::NOT_FOUND,
+            &format!("PostgREST is disabled for database '{}'", db_name),
+        ));
+    }
+
+    handle_rest_request_with_path(
+        req,
+        inner_path,
+        target.pool.clone(),
+        target.catalog.clone(),
+        target.config.clone(),
+    )
+    .await
+}
+
+/// Handles an incoming HTTP request on the `:3000` PostgREST endpoint against a single pool.
 pub async fn handle_rest_request(
     req: Request<hyper::body::Incoming>,
     pool: Arc<TransactionPool>,
     catalog_cache: CatalogCache,
     cfg: Arc<RestConfig>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
-    let method = req.method().clone();
     let path = req.uri().path().trim_matches('/').to_string();
+    handle_rest_request_with_path(req, path, pool, catalog_cache, cfg).await
+}
+
+async fn handle_rest_request_with_path(
+    req: Request<hyper::body::Incoming>,
+    path: String,
+    pool: Arc<TransactionPool>,
+    catalog_cache: CatalogCache,
+    cfg: Arc<RestConfig>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let method = req.method().clone();
     let query_str = req.uri().query().unwrap_or("").to_string();
     let headers = req.headers().clone();
+
+    // If a per-database JWT secret is configured and a Bearer token was supplied, strictly verify it
+    if !cfg.jwt_secret.is_empty() {
+        if let Some(auth_val) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+            if let Some(token) = auth_val
+                .strip_prefix("Bearer ")
+                .or_else(|| auth_val.strip_prefix("bearer "))
+            {
+                if decode_jwt_payload(token.trim(), &cfg.jwt_secret).is_none() {
+                    return Ok(error_json_response(
+                        StatusCode::UNAUTHORIZED,
+                        "Invalid JWT signature or malformed Bearer token",
+                    ));
+                }
+            }
+        }
+    }
 
     let catalog = catalog_cache.snapshot();
 
