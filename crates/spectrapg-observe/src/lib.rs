@@ -1,7 +1,12 @@
+pub mod sink;
+
 use bytes::Bytes;
 use chrono::Utc;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+pub use sink::{
+    LogSinkConfig, LogSinkFilter, LogSinkMode, QueryLogSink, resolve_log_file_path,
+};
 use spectrapg_catalog::CatalogCache;
 use spectrapg_protocol::{
     DecodedValue, FieldDescription, PgWireError, decode_bind_params, decode_wire_value,
@@ -12,29 +17,169 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
+const MAX_EXTERNAL_OP_SCALARS: usize = 256;
+
+/// Controls which queries are retained in the in-memory observability ring buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryCaptureMode {
+    /// Capture all non-ignored queries (default for local DX; bounded by `max_buffer_bytes`).
+    #[default]
+    All,
+    /// Only retain slow queries (`duration >= slow_query_ms`) and errors (recommended for production).
+    SlowAndErrors,
+    /// Retain 100% of slow queries and errors, plus `sample_rate` fraction of normal queries.
+    Sampled,
+    /// Disable query stream capture (counters remain active).
+    Off,
+}
+
+impl QueryCaptureMode {
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "slow_and_errors" | "slow" | "errors" => Some(Self::SlowAndErrors),
+            "sampled" | "sample" => Some(Self::Sampled),
+            "off" | "none" | "disabled" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Controls how bind parameters and SQL string literals are stored and exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamCaptureMode {
+    /// Do not store bind parameters and redact inline SQL string literals.
+    None,
+    /// Default (Zero-PII): replace bind parameter values with typed `[REDACTED:<type>]` markers
+    /// and redact inline SQL string literals.
+    #[default]
+    Redacted,
+    /// Explicit opt-in for local debugging: store truncated raw parameter values and reconstructed SQL.
+    Raw,
+}
+
+impl ParamCaptureMode {
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(Self::None),
+            "redacted" | "redact" | "masked" => Some(Self::Redacted),
+            "raw" | "full" => Some(Self::Raw),
+            _ => None,
+        }
+    }
+}
+
+fn default_ring_buffer_capacity() -> usize {
+    4096
+}
+fn default_max_buffer_bytes() -> usize {
+    16 * 1024 * 1024 // 16 MiB per database
+}
+fn default_max_sql_bytes() -> usize {
+    8192
+}
+fn default_max_param_bytes() -> usize {
+    256
+}
+fn default_max_params_per_query() -> usize {
+    64
+}
+fn default_retention_secs() -> u64 {
+    3600
+}
+fn default_max_burst_trackers() -> usize {
+    4096
+}
+fn default_sample_rate() -> f64 {
+    0.05
+}
+fn default_n_plus_one_threshold() -> usize {
+    5
+}
+fn default_burst_window_ms() -> u64 {
+    50
+}
+fn default_slow_query_ms() -> u64 {
+    100
+}
+fn default_idle_in_tx_warn_ms() -> u64 {
+    250
+}
+fn default_bloat_column_warn_bytes() -> usize {
+    65_536
+}
+fn default_ignore_sql_prefixes() -> Vec<String> {
+    vec![
+        "SELECT 1".to_string(),
+        "DISCARD ALL".to_string(),
+        "DEALLOCATE".to_string(),
+    ]
+}
+
 /// Configuration for the off-hot-path observability & diagnostics engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObserveConfig {
+    #[serde(default = "default_ring_buffer_capacity")]
     pub ring_buffer_capacity: usize,
+    #[serde(default = "default_max_buffer_bytes")]
+    pub max_buffer_bytes: usize,
+    #[serde(default = "default_max_sql_bytes")]
+    pub max_sql_bytes: usize,
+    #[serde(default = "default_max_param_bytes")]
+    pub max_param_bytes: usize,
+    #[serde(default = "default_max_params_per_query")]
+    pub max_params_per_query: usize,
+    #[serde(default = "default_retention_secs")]
+    pub retention_secs: u64,
+    #[serde(default = "default_max_burst_trackers")]
+    pub max_burst_trackers: usize,
+    #[serde(default)]
+    pub capture_mode: QueryCaptureMode,
+    #[serde(default = "default_sample_rate")]
+    pub sample_rate: f64,
+    #[serde(default)]
+    pub param_capture_mode: ParamCaptureMode,
+    #[serde(default = "default_ignore_sql_prefixes")]
+    pub ignore_sql_prefixes: Vec<String>,
+    #[serde(default = "default_n_plus_one_threshold")]
     pub n_plus_one_threshold: usize,
+    #[serde(default = "default_burst_window_ms")]
     pub burst_window_ms: u64,
+    #[serde(default = "default_slow_query_ms")]
     pub slow_query_ms: u64,
+    #[serde(default = "default_idle_in_tx_warn_ms")]
     pub idle_in_tx_warn_ms: u64,
+    #[serde(default = "default_bloat_column_warn_bytes")]
     pub bloat_column_warn_bytes: usize,
     #[serde(default)]
     pub gateway_admin_url: String,
+    #[serde(default)]
+    pub log_sink: LogSinkConfig,
 }
 
 impl Default for ObserveConfig {
     fn default() -> Self {
         Self {
-            ring_buffer_capacity: 4096,
-            n_plus_one_threshold: 5,
-            burst_window_ms: 50,
-            slow_query_ms: 100,
-            idle_in_tx_warn_ms: 250,
-            bloat_column_warn_bytes: 65_536,
+            ring_buffer_capacity: default_ring_buffer_capacity(),
+            max_buffer_bytes: default_max_buffer_bytes(),
+            max_sql_bytes: default_max_sql_bytes(),
+            max_param_bytes: default_max_param_bytes(),
+            max_params_per_query: default_max_params_per_query(),
+            retention_secs: default_retention_secs(),
+            max_burst_trackers: default_max_burst_trackers(),
+            capture_mode: QueryCaptureMode::All,
+            sample_rate: default_sample_rate(),
+            param_capture_mode: ParamCaptureMode::Redacted,
+            ignore_sql_prefixes: default_ignore_sql_prefixes(),
+            n_plus_one_threshold: default_n_plus_one_threshold(),
+            burst_window_ms: default_burst_window_ms(),
+            slow_query_ms: default_slow_query_ms(),
+            idle_in_tx_warn_ms: default_idle_in_tx_warn_ms(),
+            bloat_column_warn_bytes: default_bloat_column_warn_bytes(),
             gateway_admin_url: String::new(),
+            log_sink: LogSinkConfig::default(),
         }
     }
 }
@@ -88,6 +233,47 @@ pub struct RecordedQuery {
     pub cache_hit: bool,
     pub error: Option<PgWireError>,
     pub correlation: Option<CorrelatedContext>,
+    #[serde(default)]
+    pub params_redacted: bool,
+}
+
+impl RecordedQuery {
+    /// Estimates the heap + struct memory footprint of this entry for ring-buffer byte budgeting.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.peer_addr.len()
+            + self.application_name.len()
+            + self.database.len()
+            + self.user.len()
+            + self.statement_hash.len()
+            + self.sql.len()
+            + self.reconstructed_sql.as_ref().map(|s| s.len()).unwrap_or(0);
+        for p in &self.params {
+            bytes += std::mem::size_of::<DecodedValue>()
+                + match p {
+                    DecodedValue::Text(s)
+                    | DecodedValue::Uuid(s)
+                    | DecodedValue::Timestamp(s)
+                    | DecodedValue::BytesHex(s) => s.len(),
+                    DecodedValue::Json(v) => v.to_string().len(),
+                    _ => 0,
+                };
+        }
+        if let Some(ref err) = self.error {
+            bytes += err.severity.len()
+                + err.code.len()
+                + err.message.len()
+                + err.detail.as_ref().map(|s| s.len()).unwrap_or(0)
+                + err.hint.as_ref().map(|s| s.len()).unwrap_or(0);
+        }
+        if let Some(ref c) = self.correlation {
+            bytes += c.trace_id.len()
+                + c.operation_name.len()
+                + c.service.len()
+                + c.match_method.len();
+        }
+        bytes
+    }
 }
 
 /// Progressive ecosystem correlation context (attached via causal value matching or optional SQL tags).
@@ -189,6 +375,7 @@ struct BurstTrackerEntry {
 
 struct ObserveState {
     queries: VecDeque<RecordedQuery>,
+    queries_bytes: usize,
     n_plus_one_alerts: VecDeque<NPlusOneAlert>,
     idle_in_tx_alerts: VecDeque<IdleInTxAlert>,
     bloat_alerts: VecDeque<BloatAlert>,
@@ -204,6 +391,11 @@ pub struct DiagnosticsSummary {
     pub total_queries: u64,
     pub total_errors: u64,
     pub statement_cache_hits: u64,
+    pub buffer_bytes: usize,
+    pub max_buffer_bytes: usize,
+    pub dropped_events: u64,
+    pub capture_mode: QueryCaptureMode,
+    pub param_capture_mode: ParamCaptureMode,
     pub n_plus_one_alerts: Vec<NPlusOneAlert>,
     pub idle_in_tx_alerts: Vec<IdleInTxAlert>,
     pub bloat_alerts: Vec<BloatAlert>,
@@ -257,6 +449,12 @@ impl Default for QueryFilter {
 pub struct QueryStreamPage {
     pub items: Vec<RecordedQuery>,
     pub total_buffered: usize,
+    pub ring_buffer_capacity: usize,
+    pub buffer_bytes: usize,
+    pub max_buffer_bytes: usize,
+    pub dropped_events: u64,
+    pub capture_mode: QueryCaptureMode,
+    pub param_capture_mode: ParamCaptureMode,
     pub matched_count: usize,
     pub latest_id: u64,
     pub distinct_apps: Vec<String>,
@@ -271,22 +469,38 @@ pub struct ObservabilityEngine {
     total_queries: Arc<AtomicU64>,
     total_errors: Arc<AtomicU64>,
     cache_hits: Arc<AtomicU64>,
+    dropped_events: Arc<AtomicU64>,
     state: Arc<RwLock<ObserveState>>,
     catalog: Option<CatalogCache>,
     tap_tx: Option<mpsc::Sender<WireTapEvent>>,
+    log_sink: Option<Arc<Mutex<QueryLogSink>>>,
 }
 
 impl ObservabilityEngine {
     pub fn new(config: ObserveConfig) -> Self {
-        let cap = config.ring_buffer_capacity.max(64);
+        Self::build(config, None, false)
+    }
+
+    /// Creates an isolated `ObservabilityEngine` scoped to a specific database name
+    /// (ensuring isolated per-database rotating log files when `log_sink.mode = rotating_file`).
+    pub fn new_for_database(config: ObserveConfig, db_name: &str, multi_db: bool) -> Self {
+        Self::build(config, Some(db_name), multi_db)
+    }
+
+    fn build(config: ObserveConfig, db_name: Option<&str>, multi_db: bool) -> Self {
+        let cap = config.ring_buffer_capacity.max(1);
+        let log_sink = QueryLogSink::from_config(&config.log_sink, db_name, multi_db)
+            .map(|s| Arc::new(Mutex::new(s)));
         Self {
             config,
             next_id: Arc::new(AtomicU64::new(1)),
             total_queries: Arc::new(AtomicU64::new(0)),
             total_errors: Arc::new(AtomicU64::new(0)),
             cache_hits: Arc::new(AtomicU64::new(0)),
+            dropped_events: Arc::new(AtomicU64::new(0)),
             state: Arc::new(RwLock::new(ObserveState {
-                queries: VecDeque::with_capacity(cap),
+                queries: VecDeque::with_capacity(cap.min(4096)),
+                queries_bytes: 0,
                 n_plus_one_alerts: VecDeque::with_capacity(256),
                 idle_in_tx_alerts: VecDeque::with_capacity(256),
                 bloat_alerts: VecDeque::with_capacity(256),
@@ -297,7 +511,17 @@ impl ObservabilityEngine {
             })),
             catalog: None,
             tap_tx: None,
+            log_sink,
         }
+    }
+
+    /// Clears all buffered queries from this database's in-memory ring buffer.
+    pub fn clear_queries(&self) -> usize {
+        let mut st = self.state.write();
+        let cleared = st.queries.len();
+        st.queries.clear();
+        st.queries_bytes = 0;
+        cleared
     }
 
     /// Attaches the live `CatalogCache` so `correlate_query` can use `pg_catalog` foreign-key metadata
@@ -325,7 +549,9 @@ impl ObservabilityEngine {
     /// Dispatches to the background tap channel if running, or processes inline if no background worker was spawned.
     pub fn tap_wire_event(&self, ev: WireTapEvent) {
         if let Some(ref tx) = self.tap_tx {
-            let _ = tx.try_send(ev);
+            if tx.try_send(ev).is_err() {
+                self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            }
         } else {
             self.record_wire_event(ev);
         }
@@ -345,7 +571,11 @@ impl ObservabilityEngine {
             operation_name: operation_name.into(),
             service: service.into(),
             started_at_ms: now_ms,
-            scalar_values: scalar_inputs.into_iter().filter(|s| !s.is_empty()).collect(),
+            scalar_values: scalar_inputs
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .take(MAX_EXTERNAL_OP_SCALARS)
+                .collect(),
         };
         let mut st = self.state.write();
         if st.external_operations.len() >= 512 {
@@ -355,7 +585,8 @@ impl ObservabilityEngine {
     }
 
     /// Processes a wire tap event off the hot path: decodes parameters, evaluates N+1 / idle-in-tx / bloat
-    /// heuristics, reconstructs error SQL, and performs optional causal value & FK correlation.
+    /// heuristics, reconstructs error SQL (respecting `param_capture_mode`), performs optional causal
+    /// value & FK correlation, enforces memory/TTL bounds, and forwards to any configured log sink.
     pub fn record_wire_event(&self, ev: WireTapEvent) -> RecordedQuery {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.total_queries.fetch_add(1, Ordering::Relaxed);
@@ -366,27 +597,78 @@ impl ObservabilityEngine {
             self.total_errors.fetch_add(1, Ordering::Relaxed);
         }
 
-        // 1. Decode $1..$N parameters off-hot-path
-        let decoded_params =
+        let is_slow = ev.duration_us >= self.config.slow_query_ms * 1000;
+        let has_error = ev.error.is_some();
+        let params_redacted = self.config.param_capture_mode != ParamCaptureMode::Raw;
+
+        // Fast short-circuit when capture_mode == Off (counters still updated above)
+        if self.config.capture_mode == QueryCaptureMode::Off {
+            return RecordedQuery {
+                id,
+                timestamp_ms: ev.timestamp_ms,
+                client_id: ev.client_id,
+                peer_addr: ev.peer_addr,
+                application_name: ev.application_name,
+                database: ev.database,
+                user: ev.user,
+                tx_id: ev.tx_id,
+                statement_hash: ev.statement_hash,
+                sql: String::new(),
+                params: Vec::new(),
+                reconstructed_sql: None,
+                rows_returned: ev.rows_returned,
+                wire_bytes: ev.wire_bytes,
+                duration_us: ev.duration_us,
+                is_slow,
+                cache_hit: ev.cache_hit,
+                error: ev.error,
+                correlation: None,
+                params_redacted,
+            };
+        }
+
+        // 1. Decode $1..$N parameters transiently off-hot-path for correlation before redaction/truncation
+        let raw_decoded_params =
             decode_bind_params(&ev.param_formats, &ev.raw_params, &ev.param_oids);
 
-        let is_slow = ev.duration_us >= self.config.slow_query_ms * 1000;
-        let reconstructed_sql = if ev.error.is_some() || is_slow {
-            Some(reconstruct_sql_with_params(&ev.sql, &decoded_params))
+        let max_sql = self.config.max_sql_bytes.max(128);
+        let safe_sql = if params_redacted {
+            truncate_utf8(&redact_sql_literals(&ev.sql), max_sql)
+        } else {
+            truncate_utf8(&ev.sql, max_sql)
+        };
+        let stored_params = sanitize_params(
+            &raw_decoded_params,
+            self.config.param_capture_mode,
+            self.config.max_params_per_query,
+            self.config.max_param_bytes.max(16),
+        );
+        let reconstructed_sql = if !params_redacted && (has_error || is_slow) {
+            Some(truncate_utf8(
+                &reconstruct_sql_with_params(&safe_sql, &stored_params),
+                max_sql,
+            ))
         } else {
             None
         };
 
         let mut st = self.state.write();
 
-        // 2. Progressive Ecosystem Correlation (Optional SQL Tags OR Causal Value + Foreign Key Matching)
-        let correlation = self.correlate_query(&mut st, &ev, &decoded_params);
+        // 2. Progressive Ecosystem Correlation (uses transient decoded params before dropping them)
+        let correlation = self.correlate_query(&mut st, &ev, &raw_decoded_params);
 
-        // 3. Standalone Error Snapshot Reconstruction
+        // 3. Standalone Error Snapshot Reconstruction (respecting redaction & truncation)
         if let Some(ref wire_err) = ev.error {
-            let full_sql = reconstructed_sql
-                .clone()
-                .unwrap_or_else(|| reconstruct_sql_with_params(&ev.sql, &decoded_params));
+            let full_sql = if params_redacted {
+                safe_sql.clone()
+            } else {
+                reconstructed_sql.clone().unwrap_or_else(|| {
+                    truncate_utf8(
+                        &reconstruct_sql_with_params(&safe_sql, &stored_params),
+                        max_sql,
+                    )
+                })
+            };
             if st.error_snapshots.len() >= 256 {
                 st.error_snapshots.pop_front();
             }
@@ -396,9 +678,9 @@ impl ObservabilityEngine {
                 client_id: ev.client_id,
                 application_name: ev.application_name.clone(),
                 statement_hash: ev.statement_hash.clone(),
-                sql_template: ev.sql.clone(),
+                sql_template: safe_sql.clone(),
                 reconstructed_sql: full_sql,
-                params: decoded_params.clone(),
+                params: stored_params.clone(),
                 error: wire_err.clone(),
             });
         }
@@ -418,7 +700,7 @@ impl ObservabilityEngine {
                     application_name: ev.application_name.clone(),
                     tx_id,
                     idle_duration_ms: idle_ms,
-                    subsequent_sql: ev.sql.clone(),
+                    subsequent_sql: safe_sql.clone(),
                 });
             }
         }
@@ -439,7 +721,7 @@ impl ObservabilityEngine {
                     alert_id,
                     timestamp_ms: ev.timestamp_ms,
                     statement_hash: ev.statement_hash.clone(),
-                    sql: ev.sql.clone(),
+                    sql: safe_sql.clone(),
                     column_name: col_name,
                     column_bytes: col_bytes,
                     total_wire_bytes: ev.wire_bytes,
@@ -452,11 +734,24 @@ impl ObservabilityEngine {
         if !ev.statement_hash.is_empty() && ev.sql.trim_start().len() >= 6 {
             let prefix = &ev.sql.trim_start()[..6];
             if prefix.eq_ignore_ascii_case("SELECT") {
-                self.update_n_plus_one_detector(&mut st, &ev, &decoded_params, &correlation);
+                self.update_n_plus_one_detector(
+                    &mut st,
+                    &ev,
+                    &safe_sql,
+                    &stored_params,
+                    &correlation,
+                );
                 if is_slow {
-                    let full_select = reconstructed_sql
-                        .clone()
-                        .unwrap_or_else(|| reconstruct_sql_with_params(&ev.sql, &decoded_params));
+                    let full_select = if params_redacted {
+                        safe_sql.clone()
+                    } else {
+                        reconstructed_sql.clone().unwrap_or_else(|| {
+                            truncate_utf8(
+                                &reconstruct_sql_with_params(&safe_sql, &stored_params),
+                                max_sql,
+                            )
+                        })
+                    };
                     if st.shadow_explain_candidates.len() >= 128 {
                         st.shadow_explain_candidates.pop_front();
                     }
@@ -474,6 +769,27 @@ impl ObservabilityEngine {
             }
         }
 
+        // Periodically prune stale burst_trackers so the map cannot leak memory
+        if id % 256 == 0 || st.burst_trackers.len() > self.config.max_burst_trackers.max(64) {
+            self.prune_burst_trackers(&mut st, ev.timestamp_ms);
+        }
+
+        let ignored = !has_error
+            && !is_slow
+            && is_ignored_sql(&ev.sql, &self.config.ignore_sql_prefixes);
+        let should_buffer = if ignored {
+            false
+        } else {
+            match self.config.capture_mode {
+                QueryCaptureMode::All => true,
+                QueryCaptureMode::SlowAndErrors => is_slow || has_error,
+                QueryCaptureMode::Sampled => {
+                    is_slow || has_error || should_sample_id(id, self.config.sample_rate)
+                }
+                QueryCaptureMode::Off => false,
+            }
+        };
+
         let recorded = RecordedQuery {
             id,
             timestamp_ms: ev.timestamp_ms,
@@ -484,8 +800,8 @@ impl ObservabilityEngine {
             user: ev.user,
             tx_id: ev.tx_id,
             statement_hash: ev.statement_hash,
-            sql: ev.sql,
-            params: decoded_params,
+            sql: safe_sql,
+            params: stored_params,
             reconstructed_sql,
             rows_returned: ev.rows_returned,
             wire_bytes: ev.wire_bytes,
@@ -494,12 +810,57 @@ impl ObservabilityEngine {
             cache_hit: ev.cache_hit,
             error: ev.error,
             correlation,
+            params_redacted,
         };
 
-        if st.queries.len() >= self.config.ring_buffer_capacity {
-            st.queries.pop_front();
+        if should_buffer {
+            let max_cap = self.config.ring_buffer_capacity.max(1);
+            let max_bytes = self.config.max_buffer_bytes.max(4096);
+            let retention_ms = self.config.retention_secs.saturating_mul(1000);
+            let entry_bytes = recorded.estimated_bytes();
+
+            // Evict expired entries by TTL first
+            if retention_ms > 0 {
+                let cutoff = ev.timestamp_ms.saturating_sub(retention_ms);
+                while let Some(front) = st.queries.front() {
+                    if front.timestamp_ms < cutoff {
+                        if let Some(removed) = st.queries.pop_front() {
+                            st.queries_bytes =
+                                st.queries_bytes.saturating_sub(removed.estimated_bytes());
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            // Evict oldest entries to respect both entry-count and byte-size budgets
+            while st.queries.len() >= max_cap
+                || (!st.queries.is_empty() && st.queries_bytes.saturating_add(entry_bytes) > max_bytes)
+            {
+                if let Some(removed) = st.queries.pop_front() {
+                    st.queries_bytes = st.queries_bytes.saturating_sub(removed.estimated_bytes());
+                } else {
+                    break;
+                }
+            }
+
+            st.queries_bytes = st.queries_bytes.saturating_add(entry_bytes);
+            st.queries.push_back(recorded.clone());
         }
-        st.queries.push_back(recorded.clone());
+
+        // Release RwLock before any disk/stdout I/O in the optional log sink
+        drop(st);
+
+        if should_buffer {
+            if let Some(ref sink_mutex) = self.log_sink {
+                let mut sink = sink_mutex.lock();
+                if sink.should_emit(is_slow, has_error) {
+                    sink.emit_json(&recorded);
+                }
+            }
+        }
+
         recorded
     }
 
@@ -585,7 +946,7 @@ impl ObservabilityEngine {
                             _ => true,
                         };
 
-                        if is_key_or_id {
+                        if is_key_or_id && op_ctx.scalar_values.len() < MAX_EXTERNAL_OP_SCALARS {
                             let decoded_col = decode_wire_value(cell_bytes, fmt, oid);
                             if let Some(s) = decoded_col.as_scalar_string() {
                                 if s.len() >= 2 && s.len() <= 128 {
@@ -608,15 +969,36 @@ impl ObservabilityEngine {
         None
     }
 
+    fn prune_burst_trackers(&self, st: &mut ObserveState, now_ms: u64) {
+        let stale_ms = self.config.burst_window_ms.saturating_mul(10).max(5_000);
+        st.burst_trackers
+            .retain(|_, entry| now_ms.saturating_sub(entry.window_start_ms) <= stale_ms);
+
+        let max_trackers = self.config.max_burst_trackers.max(64);
+        if st.burst_trackers.len() > max_trackers {
+            let excess = st.burst_trackers.len() - max_trackers;
+            let mut oldest: Vec<((u64, String), u64)> = st
+                .burst_trackers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.window_start_ms))
+                .collect();
+            oldest.sort_by_key(|(_, ts)| *ts);
+            for (k, _) in oldest.into_iter().take(excess) {
+                st.burst_trackers.remove(&k);
+            }
+        }
+    }
+
     fn update_n_plus_one_detector(
         &self,
         st: &mut ObserveState,
         ev: &WireTapEvent,
-        decoded_params: &[DecodedValue],
+        safe_sql: &str,
+        stored_params: &[DecodedValue],
         correlation: &Option<CorrelatedContext>,
     ) {
         let key = (ev.client_id, ev.statement_hash.clone());
-        let first_param_str = decoded_params
+        let first_param_str = stored_params
             .first()
             .map(|p| p.to_sql_literal())
             .unwrap_or_else(|| "()".to_string());
@@ -672,7 +1054,7 @@ impl ObservabilityEngine {
             }
 
             let alert_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let recommendation = build_batch_recommendation(&ev.sql);
+            let recommendation = build_batch_recommendation(safe_sql);
             let alert = NPlusOneAlert {
                 alert_id,
                 timestamp_ms: ev.timestamp_ms,
@@ -681,7 +1063,7 @@ impl ObservabilityEngine {
                 application_name: ev.application_name.clone(),
                 tx_id: ev.tx_id,
                 statement_hash: ev.statement_hash.clone(),
-                sql_template: ev.sql.clone(),
+                sql_template: safe_sql.to_string(),
                 execution_count: count,
                 total_duration_us: total_dur,
                 sample_first_params: samples,
@@ -716,6 +1098,11 @@ impl ObservabilityEngine {
             total_queries: self.total_queries.load(Ordering::Relaxed),
             total_errors: self.total_errors.load(Ordering::Relaxed),
             statement_cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            buffer_bytes: st.queries_bytes,
+            max_buffer_bytes: self.config.max_buffer_bytes,
+            dropped_events: self.dropped_events.load(Ordering::Relaxed),
+            capture_mode: self.config.capture_mode,
+            param_capture_mode: self.config.param_capture_mode,
             n_plus_one_alerts: st.n_plus_one_alerts.iter().cloned().collect(),
             idle_in_tx_alerts: st.idle_in_tx_alerts.iter().cloned().collect(),
             bloat_alerts: st.bloat_alerts.iter().cloned().collect(),
@@ -875,7 +1262,7 @@ impl ObservabilityEngine {
             matched_count += 1;
             if items.len() < limit {
                 let mut cloned = q.clone();
-                if cloned.reconstructed_sql.is_none() {
+                if cloned.reconstructed_sql.is_none() && !cloned.params_redacted {
                     cloned.reconstructed_sql = if cloned.params.is_empty() {
                         Some(cloned.sql.clone())
                     } else {
@@ -889,6 +1276,12 @@ impl ObservabilityEngine {
         QueryStreamPage {
             items,
             total_buffered,
+            ring_buffer_capacity: self.config.ring_buffer_capacity,
+            buffer_bytes: st.queries_bytes,
+            max_buffer_bytes: self.config.max_buffer_bytes,
+            dropped_events: self.dropped_events.load(Ordering::Relaxed),
+            capture_mode: self.config.capture_mode,
+            param_capture_mode: self.config.param_capture_mode,
             matched_count,
             latest_id,
             distinct_apps,
@@ -904,6 +1297,8 @@ impl ObservabilityEngine {
         let n_plus_one = st.n_plus_one_alerts.len();
         let idle_tx = st.idle_in_tx_alerts.len();
         let bloat = st.bloat_alerts.len();
+        let buffer_bytes = st.queries_bytes;
+        let dropped = self.dropped_events.load(Ordering::Relaxed);
 
         format!(
             "# HELP spectrapg_queries_total Total SQL queries observed on the PGv3 wire\n\
@@ -924,14 +1319,35 @@ impl ObservabilityEngine {
              # HELP spectrapg_bloat_alerts_total Detected column payload bloat alerts\n\
              # TYPE spectrapg_bloat_alerts_total gauge\n\
              spectrapg_bloat_alerts_total {}\n\
+             # HELP spectrapg_observe_buffer_bytes Estimated in-memory query ring buffer bytes\n\
+             # TYPE spectrapg_observe_buffer_bytes gauge\n\
+             spectrapg_observe_buffer_bytes {}\n\
+             # HELP spectrapg_observe_dropped_events_total Wire tap events dropped due to channel backpressure\n\
+             # TYPE spectrapg_observe_dropped_events_total counter\n\
+             spectrapg_observe_dropped_events_total {}\n\
              # HELP spectrapg_active_backends Currently checked-out PostgreSQL backend connections\n\
              # TYPE spectrapg_active_backends gauge\n\
              spectrapg_active_backends {}\n\
              # HELP spectrapg_idle_backends Currently idle PostgreSQL backend connections\n\
              # TYPE spectrapg_idle_backends gauge\n\
              spectrapg_idle_backends {}\n",
-            total_q, total_err, cache_hits, n_plus_one, idle_tx, bloat, active_backends, idle_backends
+            total_q,
+            total_err,
+            cache_hits,
+            n_plus_one,
+            idle_tx,
+            bloat,
+            buffer_bytes,
+            dropped,
+            active_backends,
+            idle_backends
         )
+    }
+
+    /// Returns `(buffer_bytes, dropped_events)` for multi-database Prometheus export.
+    pub fn buffer_metrics(&self) -> (usize, u64) {
+        let st = self.state.read();
+        (st.queries_bytes, self.dropped_events.load(Ordering::Relaxed))
     }
 
     /// Returns numeric counter/gauge totals for Prometheus export without exposing SQL or parameters.
@@ -994,17 +1410,22 @@ impl ObserveRegistry {
         let mut total_n1 = 0usize;
         let mut total_idle_tx = 0usize;
         let mut total_bloat = 0usize;
+        let mut total_buf_bytes = 0usize;
+        let mut total_dropped = 0u64;
 
         let mut per_db_obs = Vec::with_capacity(engines_guard.len());
         for (db, eng) in engines_guard.iter() {
             let (q, err, hits, n1, idle_tx, bloat) = eng.prometheus_counters();
+            let (buf_bytes, dropped) = eng.buffer_metrics();
             total_q += q;
             total_err += err;
             total_hits += hits;
             total_n1 += n1;
             total_idle_tx += idle_tx;
             total_bloat += bloat;
-            per_db_obs.push((db.clone(), q, err, hits, n1, idle_tx, bloat));
+            total_buf_bytes += buf_bytes;
+            total_dropped += dropped;
+            per_db_obs.push((db.clone(), q, err, hits, n1, idle_tx, bloat, buf_bytes, dropped));
         }
         drop(engines_guard);
 
@@ -1030,6 +1451,12 @@ impl ObserveRegistry {
              # HELP spectrapg_bloat_alerts_total Detected column payload bloat alerts\n\
              # TYPE spectrapg_bloat_alerts_total gauge\n\
              spectrapg_bloat_alerts_total {}\n\
+             # HELP spectrapg_observe_buffer_bytes Total in-memory query ring buffer bytes across databases\n\
+             # TYPE spectrapg_observe_buffer_bytes gauge\n\
+             spectrapg_observe_buffer_bytes {}\n\
+             # HELP spectrapg_observe_dropped_events_total Total wire tap events dropped due to backpressure\n\
+             # TYPE spectrapg_observe_dropped_events_total counter\n\
+             spectrapg_observe_dropped_events_total {}\n\
              # HELP spectrapg_active_backends Currently checked-out PostgreSQL backend connections\n\
              # TYPE spectrapg_active_backends gauge\n\
              spectrapg_active_backends {}\n\
@@ -1042,6 +1469,8 @@ impl ObserveRegistry {
             total_n1,
             total_idle_tx,
             total_bloat,
+            total_buf_bytes,
+            total_dropped,
             total_active_backends,
             total_idle_backends
         );
@@ -1049,7 +1478,7 @@ impl ObserveRegistry {
         if !per_db_obs.is_empty() {
             out.push_str("# HELP spectrapg_pool_queries_total Per-database SQL queries observed\n");
             out.push_str("# TYPE spectrapg_pool_queries_total counter\n");
-            for (db, q, _, _, _, _, _) in &per_db_obs {
+            for (db, q, _, _, _, _, _, _, _) in &per_db_obs {
                 out.push_str(&format!(
                     "spectrapg_pool_queries_total{{database=\"{}\"}} {}\n",
                     escape_prom_label(db),
@@ -1058,7 +1487,7 @@ impl ObserveRegistry {
             }
             out.push_str("# HELP spectrapg_pool_query_errors_total Per-database PostgreSQL ErrorResponse frames\n");
             out.push_str("# TYPE spectrapg_pool_query_errors_total counter\n");
-            for (db, _, err, _, _, _, _) in &per_db_obs {
+            for (db, _, err, _, _, _, _, _, _) in &per_db_obs {
                 out.push_str(&format!(
                     "spectrapg_pool_query_errors_total{{database=\"{}\"}} {}\n",
                     escape_prom_label(db),
@@ -1067,11 +1496,20 @@ impl ObserveRegistry {
             }
             out.push_str("# HELP spectrapg_pool_statement_cache_hits_total Per-database prepared statement cache hits\n");
             out.push_str("# TYPE spectrapg_pool_statement_cache_hits_total counter\n");
-            for (db, _, _, hits, _, _, _) in &per_db_obs {
+            for (db, _, _, hits, _, _, _, _, _) in &per_db_obs {
                 out.push_str(&format!(
                     "spectrapg_pool_statement_cache_hits_total{{database=\"{}\"}} {}\n",
                     escape_prom_label(db),
                     hits
+                ));
+            }
+            out.push_str("# HELP spectrapg_pool_observe_buffer_bytes Per-database in-memory query ring buffer bytes\n");
+            out.push_str("# TYPE spectrapg_pool_observe_buffer_bytes gauge\n");
+            for (db, _, _, _, _, _, _, buf_bytes, _) in &per_db_obs {
+                out.push_str(&format!(
+                    "spectrapg_pool_observe_buffer_bytes{{database=\"{}\"}} {}\n",
+                    escape_prom_label(db),
+                    buf_bytes
                 ));
             }
         }
@@ -1168,6 +1606,142 @@ fn build_batch_recommendation(sql: &str) -> String {
     } else {
         "Batch repeated single-row lookups using `WHERE col = ANY($1)` or a single JOIN.".to_string()
     }
+}
+
+/// Truncates a UTF-8 string safely on a character boundary so it never exceeds `max_bytes`.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const SUFFIX: &str = "… [truncated]";
+    if max_bytes <= SUFFIX.len() {
+        let mut end = max_bytes.min(s.len());
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_string();
+    }
+    let mut end = max_bytes - SUFFIX.len();
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &s[..end], SUFFIX)
+}
+
+/// Redacts single-quoted SQL string literals (`'...'`, respecting escaped `''`) to `'[REDACTED]'`
+/// so simple-query protocol statements do not leak PII or secrets when redaction is enabled.
+pub fn redact_sql_literals(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            out.push_str("'[REDACTED]'");
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2; // escaped single quote ''
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            let ch = sql[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn sanitize_params(
+    decoded: &[DecodedValue],
+    mode: ParamCaptureMode,
+    max_params: usize,
+    max_param_bytes: usize,
+) -> Vec<DecodedValue> {
+    match mode {
+        ParamCaptureMode::None => Vec::new(),
+        ParamCaptureMode::Redacted => decoded
+            .iter()
+            .take(max_params)
+            .map(|p| {
+                let kind = match p {
+                    DecodedValue::Null => "null",
+                    DecodedValue::Bool(_) => "bool",
+                    DecodedValue::Int(_) => "int",
+                    DecodedValue::Float(_) => "float",
+                    DecodedValue::Text(_) => "text",
+                    DecodedValue::Uuid(_) => "uuid",
+                    DecodedValue::Timestamp(_) => "timestamp",
+                    DecodedValue::Json(_) => "json",
+                    DecodedValue::BytesHex(_) => "bytes",
+                };
+                DecodedValue::Text(format!("[REDACTED:{}]", kind))
+            })
+            .collect(),
+        ParamCaptureMode::Raw => decoded
+            .iter()
+            .take(max_params)
+            .map(|p| match p {
+                DecodedValue::Text(s) => DecodedValue::Text(truncate_utf8(s, max_param_bytes)),
+                DecodedValue::BytesHex(h) => {
+                    DecodedValue::BytesHex(truncate_utf8(h, max_param_bytes))
+                }
+                DecodedValue::Json(v) => {
+                    let s = v.to_string();
+                    if s.len() > max_param_bytes {
+                        DecodedValue::Text(truncate_utf8(&s, max_param_bytes))
+                    } else {
+                        DecodedValue::Json(v.clone())
+                    }
+                }
+                other => other.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn is_ignored_sql(sql: &str, prefixes: &[String]) -> bool {
+    if prefixes.is_empty() {
+        return false;
+    }
+    let trimmed = sql.trim_start();
+    prefixes.iter().any(|p| {
+        let p = p.trim();
+        !p.is_empty()
+            && trimmed.len() >= p.len()
+            && trimmed
+                .get(..p.len())
+                .map(|head| head.eq_ignore_ascii_case(p))
+                .unwrap_or(false)
+            && trimmed
+                .as_bytes()
+                .get(p.len())
+                .map(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+                .unwrap_or(true)
+    })
+}
+
+fn should_sample_id(id: u64, rate: f64) -> bool {
+    let clamped = rate.clamp(0.0, 1.0);
+    if clamped <= 0.0 {
+        return false;
+    }
+    if clamped >= 1.0 {
+        return true;
+    }
+    // SplitMix64 hash for uniform, lock-free deterministic sampling
+    let mut z = id.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let frac = (z as f64) / (u64::MAX as f64);
+    frac < clamped
 }
 
 #[cfg(test)]
@@ -1299,7 +1873,10 @@ mod tests {
 
     #[test]
     fn test_error_response_sql_reconstruction() {
-        let engine = ObservabilityEngine::new(ObserveConfig::default());
+        let engine = ObservabilityEngine::new(ObserveConfig {
+            param_capture_mode: ParamCaptureMode::Raw,
+            ..Default::default()
+        });
         let mut ev = base_event(
             2,
             None,
@@ -1395,6 +1972,8 @@ mod tests {
     fn test_query_stream_search_filters_and_reconstructs_sql() {
         let engine = ObservabilityEngine::new(ObserveConfig {
             slow_query_ms: 50,
+            param_capture_mode: ParamCaptureMode::Raw,
+            ignore_sql_prefixes: vec![],
             ..Default::default()
         });
 
@@ -1458,5 +2037,110 @@ mod tests {
         });
         assert_eq!(by_tx.matched_count, 1);
         assert_eq!(by_tx.items[0].statement_hash, "H1");
+    }
+
+    #[test]
+    fn test_default_param_redaction_and_literal_masking() {
+        let engine = ObservabilityEngine::new(ObserveConfig::default());
+        let mut ev = base_event(
+            1,
+            None,
+            "H_SECRET",
+            "SELECT * FROM users WHERE email = $1 AND role = 'superadmin'",
+        );
+        ev.param_oids = vec![OID_TEXT];
+        ev.raw_params = vec![Some(Bytes::from_static(b"secret@example.com"))];
+        ev.duration_us = 250_000; // slow
+        ev.error = Some(PgWireError {
+            severity: "ERROR".to_string(),
+            code: "42501".to_string(),
+            message: "permission denied".to_string(),
+            detail: None,
+            hint: None,
+        });
+
+        let rec = engine.record_wire_event(ev);
+        assert!(rec.params_redacted);
+        assert!(rec.reconstructed_sql.is_none());
+        assert!(!rec.sql.contains("superadmin"));
+        assert!(rec.sql.contains("'[REDACTED]'"));
+        assert_eq!(rec.params, vec![DecodedValue::Text("[REDACTED:text]".to_string())]);
+
+        let page = engine.query_stream(&QueryFilter::default());
+        assert_eq!(page.matched_count, 1);
+        assert!(page.items[0].reconstructed_sql.is_none());
+
+        let diag = engine.diagnostics_summary(10);
+        assert!(!diag.recent_errors[0].reconstructed_sql.contains("secret@example.com"));
+        assert!(!diag.recent_errors[0].reconstructed_sql.contains("superadmin"));
+        assert!(!diag.shadow_explain_candidates[0].explain_sql.contains("secret@example.com"));
+    }
+
+    #[test]
+    fn test_byte_budget_eviction_truncation_and_clear() {
+        let engine = ObservabilityEngine::new(ObserveConfig {
+            ring_buffer_capacity: 1000,
+            max_buffer_bytes: 8192,
+            max_sql_bytes: 256,
+            retention_secs: 0,
+            ..Default::default()
+        });
+
+        let huge_sql = format!("SELECT '{}'", "a".repeat(20_000));
+        for i in 0..50 {
+            let mut ev = base_event(i, None, "H_BIG", &huge_sql);
+            ev.sql = format!("SELECT {} /* {} */", i, "x".repeat(2000));
+            engine.record_wire_event(ev);
+        }
+
+        let page = engine.query_stream(&QueryFilter::default());
+        assert!(page.buffer_bytes <= 8192, "buffer_bytes={} exceeded 8192", page.buffer_bytes);
+        assert!(page.total_buffered < 50);
+        assert!(page.items[0].sql.len() <= 256);
+        assert!(page.items[0].sql.ends_with("… [truncated]"));
+
+        let cleared = engine.clear_queries();
+        assert_eq!(cleared, page.total_buffered);
+        let after = engine.query_stream(&QueryFilter::default());
+        assert_eq!(after.total_buffered, 0);
+        assert_eq!(after.buffer_bytes, 0);
+    }
+
+    #[test]
+    fn test_capture_modes_ignore_prefixes_and_burst_tracker_pruning() {
+        let engine = ObservabilityEngine::new(ObserveConfig {
+            capture_mode: QueryCaptureMode::SlowAndErrors,
+            slow_query_ms: 50,
+            max_burst_trackers: 64,
+            ..Default::default()
+        });
+
+        // Fast queries should not be buffered, but counters & burst tracker pruning must work
+        for i in 0..120u64 {
+            let mut ev = base_event(i, None, &format!("H_{}", i), "SELECT * FROM items WHERE id = $1");
+            ev.duration_us = 500; // fast
+            ev.timestamp_ms = 1_700_000_000_000 + i * 1000;
+            engine.record_wire_event(ev);
+        }
+
+        // One slow query should be buffered
+        let mut slow = base_event(999, None, "H_SLOW", "SELECT * FROM orders");
+        slow.duration_us = 100_000;
+        slow.timestamp_ms = 1_700_000_200_000;
+        engine.record_wire_event(slow);
+
+        let page = engine.query_stream(&QueryFilter::default());
+        assert_eq!(page.total_buffered, 1);
+        assert_eq!(page.items[0].statement_hash, "H_SLOW");
+        let diag = engine.diagnostics_summary(10);
+        assert_eq!(diag.total_queries, 121);
+        assert!(engine.state.read().burst_trackers.len() <= 64);
+
+        // Ignored prefix (SELECT 1) should be skipped in All mode when fast & non-error
+        let all_engine = ObservabilityEngine::new(ObserveConfig::default());
+        let mut hc = base_event(1, None, "H_HC", "SELECT 1");
+        hc.duration_us = 100;
+        all_engine.record_wire_event(hc);
+        assert_eq!(all_engine.query_stream(&QueryFilter::default()).total_buffered, 0);
     }
 }
