@@ -48,8 +48,31 @@ max_cached_statements_per_backend = 512
 admin_databases = ["spectrapg", "pgbouncer"]
 
 [observability]
-# Capacity of the lock-free recent query & telemetry ring buffer
+# Query capture mode for the in-memory ring buffer:
+#   "all"             — default for local DX (bounded by max_buffer_bytes & ring_buffer_capacity)
+#   "slow_and_errors" — recommended for high-QPS production workloads
+#   "sampled"         — 100% of slow/error queries + sample_rate fraction of fast queries
+#   "off"             — disable query stream retention (Prometheus counters stay active)
+capture_mode = "all"
+# Sampling fraction (0.0..=1.0) used when capture_mode = "sampled"
+sample_rate = 0.05
+# Parameter & SQL literal capture mode (Zero-PII by default):
+#   "redacted" — default; replaces bind values with [REDACTED:<type>] and masks SQL string literals
+#   "none"     — omits bind parameters and masks SQL string literals
+#   "raw"      — explicit opt-in for local debugging (captures truncated raw parameters & runnable SQL)
+param_capture_mode = "redacted"
+# Dual-bounded per-database ring buffer limits (whichever limit is hit first triggers FIFO eviction)
 ring_buffer_capacity = 4096
+max_buffer_bytes = 16777216 # 16 MiB per database
+max_sql_bytes = 8192        # 8 KiB per query string (UTF-8 safe truncation)
+max_param_bytes = 256       # 256 B per parameter when param_capture_mode = "raw"
+max_params_per_query = 64
+# Time-based TTL eviction in seconds (0 disables TTL)
+retention_secs = 3600
+# Maximum tracked (client, statement) entries in the N+1 burst detector map
+max_burst_trackers = 4096
+# Fast, non-error SQL prefixes suppressed from the query stream buffer (set to [] to capture all)
+ignore_sql_prefixes = ["SELECT 1", "DISCARD ALL", "DEALLOCATE"]
 # Standalone N+1 query burst detector threshold (executions of same statement hash in one tx/burst)
 n_plus_one_threshold = 5
 # Burst window in milliseconds for non-transactional N+1 detection
@@ -62,6 +85,18 @@ idle_in_tx_warn_ms = 250
 bloat_column_warn_bytes = 65536
 # Optional URL of SpectraGQL Admin API for progressive ecosystem correlation (leave empty for standalone)
 gateway_admin_url = ""
+
+[observability.log_sink]
+# Optional off-hot-path structured JSONL query log sink: "none" (default) | "stdout_jsonl" | "rotating_file"
+mode = "none"
+# Which queries to forward to the sink: "slow_and_errors" (default) | "captured"
+filter = "slow_and_errors"
+# File path when mode = "rotating_file" (supports {db} placeholder for multi-database isolation)
+file_path = ""
+# Max size per log file in bytes before rotation (default 50 MiB, min 64 KiB)
+max_file_bytes = 52428800
+# Max number of rotated files retained per database (active + backups; 0600 permissions on Unix)
+max_files = 5
 
 [rest]
 # Default schema exposed by the PostgREST HTTP interface

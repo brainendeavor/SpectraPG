@@ -311,6 +311,8 @@
           <option value="5000">5s</option>
         </select>
         <button class="btn" id="btn-refresh-now">Refresh</button>
+        <button class="btn" id="btn-clear-buffer" title="Clear in-memory query ring buffer for selected database">Clear Buffer</button>
+        <span id="buffer-status" class="mono" style="font-size:11px;color:var(--muted);"></span>
         <span style="width:1px;height:18px;background:var(--border);"></span>
 
         <input type="text" id="f-search" class="search-input" placeholder="Search SQL, $params, hash, app, error, trace..." />
@@ -661,6 +663,14 @@
     };
 
     // ---------- API Fetching ----------
+    function apiFetch(url, opts = {}) {
+      const headers = Object.assign({}, opts.headers || {});
+      if (state.adminToken) {
+        headers['Authorization'] = `Bearer ${state.adminToken}`;
+      }
+      return fetch(url, Object.assign({}, opts, { headers }));
+    }
+
     async function loadStatus() {
       try {
         const res = await fetch('/api/v1/status');
@@ -682,12 +692,37 @@
         state.adminToken = t.trim();
         sessionStorage.setItem('spectrapg_admin_token', state.adminToken);
         showToast(state.adminToken ? 'Admin token saved' : 'Admin token cleared');
+        fetchPoolsAndDiag();
+        fetchFlow(true);
       }
+    });
+
+    document.getElementById('btn-clear-buffer').addEventListener('click', async () => {
+      if (!state.selectedDb) return;
+      try {
+        const res = await apiFetch(`/api/v1/queries/clear?db=${encodeURIComponent(state.selectedDb)}`, { method: 'POST' });
+        if (res.status === 401) {
+          showToast('Admin token required — click Admin Token button');
+          return;
+        }
+        if (res.ok) {
+          const data = await res.json();
+          showToast(`Cleared ${Number(data.cleared) || 0} buffered queries`);
+          fetchFlow(true);
+          fetchPoolsAndDiag();
+        }
+      } catch {}
     });
 
     async function fetchPoolsAndDiag() {
       try {
-        const pools = await fetch('/api/v1/pools').then(r => r.json());
+        const poolsRes = await apiFetch('/api/v1/pools');
+        if (poolsRes.status === 401) {
+          document.getElementById('btn-token').style.display = 'inline-flex';
+          document.getElementById('flow-tbody').innerHTML = `<tr><td colspan="10" class="empty-state">Authentication required — click <strong>Admin Token</strong> in the top bar to enter SPECTRA_PG_ADMIN_TOKEN.</td></tr>`;
+          return;
+        }
+        const pools = await poolsRes.json();
         state.pools = pools;
         const poolList = Array.isArray(pools.pools) ? pools.pools : [pools];
         const dbNames = poolList.map(p => p.database).filter(Boolean);
@@ -706,7 +741,9 @@
         document.getElementById('pill-pools').textContent = poolList.length;
 
         const diagUrl = state.selectedDb ? `/api/v1/diagnostics?db=${encodeURIComponent(state.selectedDb)}` : '/api/v1/diagnostics';
-        const diag = await fetch(diagUrl).then(r => r.json());
+        const diagRes = await apiFetch(diagUrl);
+        if (!diagRes.ok) return;
+        const diag = await diagRes.json();
         state.diag = diag;
 
         const alertCount = (diag.n_plus_one_alerts || []).length + (diag.idle_in_tx_alerts || []).length + (diag.bloat_alerts || []).length + (diag.recent_errors || []).length;
@@ -734,8 +771,25 @@
       if (state.filters.statement_hash) params.set('statement_hash', state.filters.statement_hash);
 
       try {
-        const page = await fetch('/api/v1/queries?' + params.toString()).then(r => r.json());
+        const res = await apiFetch('/api/v1/queries?' + params.toString());
+        if (res.status === 401) {
+          document.getElementById('btn-token').style.display = 'inline-flex';
+          return;
+        }
+        const page = await res.json();
         if (!page || !Array.isArray(page.items)) return;
+
+        // Update buffer telemetry badge
+        const bufEl = document.getElementById('buffer-status');
+        if (bufEl) {
+          const cap = Number(page.ring_buffer_capacity) || 4096;
+          const usedBytes = Number(page.buffer_bytes) || 0;
+          const maxBytes = Number(page.max_buffer_bytes) || 0;
+          const mode = page.capture_mode || 'all';
+          const pmode = page.param_capture_mode || 'redacted';
+          const dropped = Number(page.dropped_events) || 0;
+          bufEl.textContent = `Buf ${Number(page.total_buffered)||0}/${cap} · ${fmtBytes(usedBytes)}/${fmtBytes(maxBytes)} · ${mode} · params:${pmode}` + (dropped > 0 ? ` · dropped:${dropped}` : '');
+        }
 
         // Update app dropdown options
         const appSel = document.getElementById('f-app');
@@ -812,14 +866,15 @@
             <td>
               <div style="display:flex;align-items:center;gap:6px;">
                 ${q.error ? `<span class="badge badge-err" title="${esc(q.error.message)}">ERR ${esc(q.error.code)}</span>` : ''}
+                ${q.params_redacted ? `<span class="badge badge-muted" title="Parameters and literals redacted (param_capture_mode = redacted)">REDACTED</span>` : ''}
                 ${q.correlation ? `<span class="badge badge-info" title="Trace: ${esc(q.correlation.trace_id)}">${esc(q.correlation.operation_name)}</span>` : ''}
                 <span class="sql-preview" title="${esc(displaySql)}">${esc(displaySql)}</span>
               </div>
             </td>
             <td>
               <div style="display:flex;gap:4px;">
-                <button class="btn btn-xs" onclick="event.stopPropagation();copyQueryById(${Number(q.id)})" title="Copy Runnable SQL">Copy</button>
-                <button class="btn btn-xs btn-primary" onclick="event.stopPropagation();openInRunnerById(${Number(q.id)}, false)" title="Open in SQL Runner & Run">Run</button>
+                <button class="btn btn-xs" onclick="event.stopPropagation();copyQueryById(${Number(q.id)})" title="Copy SQL">Copy</button>
+                ${(!q.params_redacted || q.reconstructed_sql) ? `<button class="btn btn-xs btn-primary" onclick="event.stopPropagation();openInRunnerById(${Number(q.id)}, false)" title="Open in SQL Runner & Run">Run</button>` : ''}
               </div>
             </td>
           </tr>
@@ -965,7 +1020,7 @@
       const list = document.getElementById('schema-list');
       list.innerHTML = `<div class="empty-state">Loading schema...</div>`;
       try {
-        const res = await fetch(`/api/v1/catalog?db=${encodeURIComponent(state.selectedDb)}`);
+        const res = await apiFetch(`/api/v1/catalog?db=${encodeURIComponent(state.selectedDb)}`);
         if (!res.ok) throw new Error('Catalog unavailable');
         state.catalog = await res.json();
         renderSchemaSidebar();
