@@ -1,0 +1,1451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SpectraPG — Wire Pooler, Query Flow &amp; SQL Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="alternate icon" href="/favicon.ico" />
+  <style>
+    :root {
+      --bg: #080c15;
+      --bg-elev: #0f1626;
+      --card: #131c31;
+      --card-hover: #18233d;
+      --border: #22304e;
+      --border-strong: #31456e;
+      --text: #e2e8f0;
+      --muted: #8b9bb4;
+      --accent: #2E7DFF;
+      --accent-soft: rgba(46, 125, 255, 0.16);
+      --cyan: #00F0FF;
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.16);
+      --err: #ef4444;
+      --err-soft: rgba(239, 68, 68, 0.16);
+      --ok: #10b981;
+      --ok-soft: rgba(16, 185, 129, 0.16);
+      --purple: #a78bfa;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; }
+    body { display: flex; flex-direction: column; overflow: hidden; }
+
+    /* Top Bar */
+    header {
+      display: flex; align-items: center; justify-content: space-between; gap: 14px;
+      padding: 10px 18px; background: var(--bg-elev); border-bottom: 1px solid var(--border);
+      flex-shrink: 0; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .logo-box {
+      width: 34px; height: 34px; display: flex; align-items: center; justify-content: center;
+      background: radial-gradient(circle, rgba(46,125,255,0.22) 0%, rgba(15,23,42,0.95) 75%);
+      border: 1px solid rgba(46,125,255,0.45); border-radius: 8px;
+      box-shadow: 0 0 10px rgba(46,125,255,0.22); flex-shrink: 0;
+    }
+    .brand-title { font-size: 16px; font-weight: 800; letter-spacing: 0.05em; }
+    .nav-tabs { display: flex; gap: 4px; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
+    .nav-tab {
+      background: transparent; border: none; color: var(--muted); padding: 6px 12px;
+      border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600;
+      display: inline-flex; align-items: center; gap: 6px; transition: 0.15s;
+    }
+    .nav-tab:hover { color: var(--text); background: rgba(255,255,255,0.04); }
+    .nav-tab.active { background: var(--accent); color: #fff; }
+    .tab-pill { background: rgba(0,0,0,0.28); padding: 1px 6px; border-radius: 999px; font-size: 10px; font-family: var(--mono); }
+
+    .header-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    select, input[type="text"], input[type="number"], input[type="password"] {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 5px 9px; font-size: 12px; font-family: var(--sans); outline: none;
+    }
+    select:focus, input:focus, textarea:focus { border-color: var(--accent); }
+
+    .btn {
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: 0.12s;
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--card-hover); border-color: var(--border-strong); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover { background: #256ce0; }
+    .btn-warn { background: var(--warn-soft); border-color: rgba(245,158,11,0.45); color: var(--warn); }
+    .btn-ok { background: var(--ok-soft); border-color: rgba(16,185,129,0.45); color: var(--ok); }
+    .btn-err { background: var(--err-soft); border-color: rgba(239,68,68,0.45); color: var(--err); }
+    .btn-xs { padding: 2px 7px; font-size: 11px; border-radius: 4px; }
+
+    .badge { padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; gap: 4px; font-family: var(--mono); }
+    .badge-ok { background: var(--ok-soft); color: var(--ok); }
+    .badge-warn { background: var(--warn-soft); color: var(--warn); }
+    .badge-err { background: var(--err-soft); color: var(--err); }
+    .badge-info { background: var(--accent-soft); color: #7cb0ff; }
+    .badge-muted { background: rgba(148,163,184,0.14); color: var(--muted); }
+
+    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+    .dot-live { background: var(--ok); box-shadow: 0 0 8px var(--ok); animation: pulse 1.6s infinite; }
+    .dot-paused { background: var(--warn); }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+    /* Main Layout */
+    main { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
+    .tab-view { display: none; flex: 1; overflow: hidden; flex-direction: column; }
+    .tab-view.active { display: flex; }
+
+    /* KPI Strip */
+    .kpi-strip {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px;
+      padding: 10px 18px; background: var(--bg); border-bottom: 1px solid var(--border); flex-shrink: 0;
+    }
+    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+    .kpi-label { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; }
+    .kpi-val { font-size: 18px; font-weight: 700; margin-top: 2px; font-family: var(--mono); }
+
+    /* Filter Toolbars */
+    .toolbar {
+      display: flex; align-items: center; gap: 8px; padding: 8px 18px;
+      background: var(--bg-elev); border-bottom: 1px solid var(--border); flex-wrap: wrap; flex-shrink: 0;
+    }
+    .search-input { flex: 1; min-width: 220px; font-family: var(--mono); }
+    .pill-group { display: inline-flex; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 2px; }
+    .pill {
+      background: transparent; border: none; color: var(--muted); padding: 3px 8px;
+      border-radius: 4px; cursor: pointer; font-size: 11px; font-weight: 600; font-family: var(--mono);
+    }
+    .pill:hover { color: var(--text); }
+    .pill.active { background: var(--accent-soft); color: #93c5fd; }
+    .pill.active-err { background: var(--err-soft); color: #fca5a5; }
+    .pill.active-warn { background: var(--warn-soft); color: #fcd34d; }
+
+    /* Split Workspace (Flow + Inspector) */
+    .flow-split { flex: 1; display: flex; overflow: hidden; }
+    .flow-table-wrap { flex: 1; overflow: auto; }
+    .inspector {
+      width: 480px; max-width: 48vw; border-left: 1px solid var(--border);
+      background: var(--bg-elev); display: none; flex-direction: column; overflow: hidden; flex-shrink: 0;
+    }
+    .inspector.open { display: flex; }
+    .inspector-head {
+      padding: 10px 14px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .inspector-body { flex: 1; overflow: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px; }
+
+    /* Tables */
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th {
+      position: sticky; top: 0; z-index: 2; background: var(--bg-elev);
+      color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em;
+      white-space: nowrap;
+    }
+    tbody tr.flow-row { cursor: pointer; transition: background 0.08s; }
+    tbody tr.flow-row:hover { background: var(--card-hover); }
+    tbody tr.flow-row.selected { background: rgba(46, 125, 255, 0.20); }
+    tbody tr.flow-row.row-err { background: rgba(239, 68, 68, 0.07); }
+    .mono { font-family: var(--mono); }
+    .sql-preview {
+      font-family: var(--mono); max-width: 480px; white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis; color: #dbeafe;
+    }
+    .wf-bar-wrap { display: flex; align-items: center; gap: 6px; min-width: 110px; }
+    .wf-track { flex: 1; height: 6px; background: rgba(255,255,255,0.07); border-radius: 3px; overflow: hidden; }
+    .wf-fill { height: 100%; border-radius: 3px; min-width: 2px; }
+
+    .verb-SELECT { color: #38bdf8; }
+    .verb-INSERT { color: #34d399; }
+    .verb-UPDATE { color: #fbbf24; }
+    .verb-DELETE { color: #f87171; }
+    .verb-OTHER { color: #c084fc; }
+
+    /* Inspector Cards */
+    .meta-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+    .meta-item { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
+    .meta-k { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+    .meta-v { font-family: var(--mono); font-size: 12px; margin-top: 2px; word-break: break-all; }
+    .clickable-filter { color: #60a5fa; cursor: pointer; text-decoration: underline dotted; }
+    .code-box {
+      background: #060a12; border: 1px solid var(--border); border-radius: 6px;
+      padding: 10px; font-family: var(--mono); font-size: 12px; line-height: 1.5;
+      white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto; color: #e2e8f0;
+    }
+    .section-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; }
+
+    /* SQL Runner Layout */
+    .runner-layout { flex: 1; display: flex; overflow: hidden; }
+    .schema-sidebar {
+      width: 250px; border-right: 1px solid var(--border); background: var(--bg-elev);
+      display: flex; flex-direction: column; overflow: hidden; flex-shrink: 0;
+    }
+    .schema-list { flex: 1; overflow: auto; padding: 8px; }
+    .schema-tbl { margin-bottom: 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); overflow: hidden; }
+    .schema-tbl-head {
+      padding: 6px 8px; display: flex; align-items: center; justify-content: space-between;
+      cursor: pointer; font-family: var(--mono); font-size: 12px; font-weight: 600;
+    }
+    .schema-tbl-head:hover { background: var(--card-hover); }
+    .schema-cols { display: none; border-top: 1px solid var(--border); padding: 4px 8px; background: var(--bg); }
+    .schema-tbl.open .schema-cols { display: block; }
+    .schema-col { display: flex; justify-content: space-between; gap: 6px; padding: 2px 0; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+    .runner-main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+    .editor-pane { padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--bg-elev); display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
+    .sql-textarea {
+      width: 100%; height: 125px; resize: vertical; background: #060a12; color: #e2e8f0;
+      border: 1px solid var(--border); border-radius: 6px; padding: 10px;
+      font-family: var(--mono); font-size: 13px; line-height: 1.5; outline: none;
+    }
+    .editor-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
+    /* Zero-Dependency Interactive SQL Data Grid */
+    .grid-pane { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+    .grid-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 6px 14px; background: var(--bg); border-bottom: 1px solid var(--border); flex-shrink: 0; flex-wrap: wrap;
+    }
+    .grid-scroll { flex: 1; overflow: auto; position: relative; }
+    .data-grid { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; }
+    .data-grid th {
+      position: sticky; top: 0; z-index: 3; background: var(--bg-elev);
+      border-right: 1px solid var(--border); border-bottom: 1px solid var(--border-strong);
+      padding: 6px 18px 6px 8px; user-select: none; cursor: pointer; overflow: hidden; text-overflow: ellipsis;
+    }
+    .data-grid th:hover { background: var(--card-hover); }
+    .data-grid th .col-type { display: block; font-size: 10px; font-weight: 400; color: #64748b; font-family: var(--mono); text-transform: none; margin-top: 1px; }
+    .data-grid th .resizer {
+      position: absolute; right: 0; top: 0; bottom: 0; width: 6px; cursor: col-resize;
+    }
+    .data-grid th .resizer:hover { background: var(--accent); }
+    .data-grid td {
+      border-right: 1px solid rgba(34,48,78,0.55); border-bottom: 1px solid rgba(34,48,78,0.55);
+      padding: 5px 8px; font-family: var(--mono); font-size: 12px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: copy;
+    }
+    .data-grid tbody tr:nth-child(even) { background: rgba(255,255,255,0.015); }
+    .data-grid tbody tr:hover { background: rgba(46,125,255,0.12); }
+    .cell-null { color: #64748b; font-style: italic; }
+    .cell-num { text-align: right; color: #93c5fd; }
+    .cell-bool { color: #c084fc; }
+    .cell-json { color: #34d399; cursor: pointer; text-decoration: underline dotted; }
+    .rownum-col { width: 46px; text-align: right; color: #64748b; background: rgba(8,12,21,0.5); }
+
+    /* Scrollable Panels (Diagnostics & Pools) */
+    .scroll-page { flex: 1; overflow: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 16px; }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .panel h3 { margin: 0 0 10px 0; font-size: 14px; display: flex; align-items: center; justify-content: space-between; }
+
+    /* Modal & Toast */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 50;
+      display: none; align-items: center; justify-content: center; padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--bg-elev); border: 1px solid var(--border-strong); border-radius: 10px;
+      width: 640px; max-width: 92vw; max-height: 82vh; display: flex; flex-direction: column; overflow: hidden;
+    }
+    .modal-head { padding: 12px 14px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; font-weight: 700; }
+    .modal-body { padding: 14px; overflow: auto; flex: 1; }
+    .toast {
+      position: fixed; bottom: 18px; right: 18px; z-index: 60;
+      background: #10b981; color: #04130d; font-weight: 700; padding: 8px 14px;
+      border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.4); opacity: 0;
+      transform: translateY(8px); transition: 0.18s; pointer-events: none;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .empty-state { padding: 36px; text-align: center; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="logo-box">
+        <svg viewBox="0 0 1024 1024" width="26" height="26">
+          <g transform="translate(0, 62)">
+            <g fill="#FFFFFF"><polygon points="505,175 280,295 280,335 505,455"/><polygon points="519,175 744,295 744,335 519,455"/></g>
+            <g fill="#00F0FF"><polygon points="280,365 505,485 505,585 280,465"/><polygon points="744,365 519,485 519,585 744,465"/></g>
+            <g fill="#2E7DFF"><polygon points="280,495 505,615 505,725 280,605"/><polygon points="744,495 519,615 519,725 744,605"/></g>
+          </g>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title"><span style="color:#fff">SPECTRA</span><span style="color:var(--accent)">PG</span></div>
+      </div>
+      <nav class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-tab="flow">Query Flow <span class="tab-pill" id="pill-flow">0</span></button>
+        <button class="nav-tab" data-tab="runner">SQL Runner</button>
+        <button class="nav-tab" data-tab="diagnostics">Diagnostics <span class="tab-pill" id="pill-diag">0</span></button>
+        <button class="nav-tab" data-tab="pools">Pools <span class="tab-pill" id="pill-pools">0</span></button>
+      </nav>
+    </div>
+
+    <div class="header-controls">
+      <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;">
+        Database:
+        <select id="db-select" class="mono"></select>
+      </label>
+      <button class="btn" id="btn-token" style="display:none;" title="Set SPECTRA_PG_ADMIN_TOKEN for SQL Runner">Auth Token</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- TAB 1: QUERY FLOW -->
+    <section class="tab-view active" id="tab-flow">
+      <div class="kpi-strip" id="kpi-strip"></div>
+
+      <div class="toolbar">
+        <button class="btn btn-ok" id="btn-pause" title="Pause/Resume live flow (Space)">
+          <span class="dot dot-live" id="flow-dot"></span>
+          <span id="flow-status-txt">LIVE</span>
+        </button>
+        <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;cursor:pointer;">
+          <input type="checkbox" id="chk-autopause" checked /> Auto-pause on inspect
+        </label>
+        <select id="poll-rate" title="Poll interval">
+          <option value="1000">1s</option>
+          <option value="1500" selected>1.5s</option>
+          <option value="3000">3s</option>
+          <option value="5000">5s</option>
+        </select>
+        <button class="btn" id="btn-refresh-now">Refresh</button>
+        <span style="width:1px;height:18px;background:var(--border);"></span>
+
+        <input type="text" id="f-search" class="search-input" placeholder="Search SQL, $params, hash, app, error, trace..." />
+        <select id="f-app" title="Filter by application_name"><option value="">All Apps</option></select>
+        <div class="pill-group" id="f-verbs">
+          <button class="pill active" data-verb="">ALL</button>
+          <button class="pill" data-verb="SELECT">SELECT</button>
+          <button class="pill" data-verb="INSERT">INSERT</button>
+          <button class="pill" data-verb="UPDATE">UPDATE</button>
+          <button class="pill" data-verb="DELETE">DELETE</button>
+          <button class="pill" data-verb="OTHER">OTHER</button>
+        </div>
+        <div class="pill-group">
+          <button class="pill" id="f-err">Errors</button>
+          <button class="pill" id="f-slow">Slow</button>
+          <button class="pill" id="f-miss">Cache Miss</button>
+        </div>
+        <input type="number" id="f-min-ms" style="width:82px;" min="0" step="1" placeholder="Min ms" title="Minimum duration in ms" />
+        <span id="active-chip-wrap" style="display:inline-flex;gap:6px;align-items:center;"></span>
+        <button class="btn btn-xs" id="btn-clear-filters" style="display:none;">Clear</button>
+      </div>
+
+      <div class="flow-split">
+        <div class="flow-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:74px;">ID</th>
+                <th style="width:84px;">Time</th>
+                <th style="width:120px;">App</th>
+                <th style="width:68px;">Verb</th>
+                <th style="width:135px;">Duration</th>
+                <th style="width:74px;">Rows</th>
+                <th style="width:68px;">Params</th>
+                <th style="width:62px;">Cache</th>
+                <th>SQL Query</th>
+                <th style="width:112px;">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="flow-tbody"></tbody>
+          </table>
+        </div>
+
+        <aside class="inspector" id="inspector">
+          <div class="inspector-head">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <strong class="mono" id="ins-title">Query #0</strong>
+              <span id="ins-status"></span>
+            </div>
+            <button class="btn btn-xs" id="ins-close" title="Close (Esc)">✕</button>
+          </div>
+          <div class="inspector-body" id="ins-body"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- TAB 2: SQL RUNNER & DATA GRID -->
+    <section class="tab-view" id="tab-runner">
+      <div class="runner-layout">
+        <aside class="schema-sidebar">
+          <div style="padding:8px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:6px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <strong style="font-size:11px;text-transform:uppercase;color:var(--muted);">Schema Browser</strong>
+              <button class="btn btn-xs" id="btn-reload-catalog">↻</button>
+            </div>
+            <input type="text" id="schema-filter" placeholder="Filter tables..." />
+          </div>
+          <div class="schema-list" id="schema-list"><div class="empty-state">Loading catalog...</div></div>
+        </aside>
+
+        <div class="runner-main">
+          <div class="editor-pane">
+            <textarea id="sql-editor" class="sql-textarea" spellcheck="false" placeholder="SELECT now(), current_database();"></textarea>
+            <div class="editor-actions">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-primary" id="btn-run-sql">▶ Run Query <span style="opacity:0.75;font-size:10px;">(⌘/Ctrl+↵)</span></button>
+                <button class="btn" id="btn-run-explain">Run EXPLAIN (ANALYZE, BUFFERS)</button>
+                <span class="badge badge-ok" id="badge-ro-mode" title="Wrapped in BEGIN TRANSACTION READ ONLY; ...; ROLLBACK;">🔒 READ-ONLY</span>
+                <label id="write-toggle-wrap" style="display:none;font-size:11px;color:var(--err);align-items:center;gap:4px;cursor:pointer;">
+                  <input type="checkbox" id="chk-allow-writes" /> Allow Writes
+                </label>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <label style="font-size:11px;color:var(--muted);">Max rows:
+                  <select id="runner-max-rows">
+                    <option value="100">100</option>
+                    <option value="500" selected>500</option>
+                    <option value="1000">1,000</option>
+                    <option value="2500">2,500</option>
+                  </select>
+                </label>
+                <select id="runner-history" style="max-width:220px;"><option value="">Recent History...</option></select>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-pane">
+            <div class="grid-bar">
+              <div id="grid-meta" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span style="color:var(--muted);">Run a query or click <strong>Run</strong> on any row in Query Flow.</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <input type="text" id="grid-filter" placeholder="Filter results..." style="width:170px;display:none;" />
+                <button class="btn btn-xs" id="btn-export-csv" style="display:none;">Export CSV</button>
+                <button class="btn btn-xs" id="btn-export-json" style="display:none;">Export JSON</button>
+              </div>
+            </div>
+            <div class="grid-scroll" id="grid-scroll">
+              <div class="empty-state">No results yet.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: DIAGNOSTICS -->
+    <section class="tab-view" id="tab-diagnostics">
+      <div class="scroll-page" id="diag-content"></div>
+    </section>
+
+    <!-- TAB 4: POOLS -->
+    <section class="tab-view" id="tab-pools">
+      <div class="scroll-page" id="pools-content"></div>
+    </section>
+  </main>
+
+  <!-- JSON / Cell Viewer Modal -->
+  <div class="modal-backdrop" id="json-modal">
+    <div class="modal">
+      <div class="modal-head">
+        <span id="modal-title">Cell Value</span>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-xs" id="modal-copy">Copy</button>
+          <button class="btn btn-xs" id="modal-close">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <pre class="code-box" id="modal-pre" style="max-height:60vh;margin:0;"></pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast">Copied!</div>
+
+  <script>
+    // ---------- Utilities ----------
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function fmtDuration(us) {
+      const n = Number(us) || 0;
+      if (n >= 1_000_000) return (n / 1_000_000).toFixed(2) + 's';
+      if (n >= 1_000) return (n / 1_000).toFixed(2) + 'ms';
+      return n + 'µs';
+    }
+    function fmtBytes(b) {
+      const n = Number(b) || 0;
+      if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+      if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+      return n + ' B';
+    }
+    function fmtTime(ms) {
+      if (!ms) return '-';
+      const d = new Date(ms);
+      return d.toTimeString().slice(0, 8) + '.' + String(d.getMilliseconds()).padStart(3, '0');
+    }
+    function detectVerb(sql) {
+      const s = String(sql || '').replace(/^\s*(\/\*[\s\S]*?\*\/\s*|--[^\n]*\n\s*)*/g, '');
+      const m = s.match(/^[A-Za-z]+/);
+      const w = m ? m[0].toUpperCase() : '';
+      if (w === 'SELECT' || w === 'WITH') return 'SELECT';
+      if (w === 'INSERT' || w === 'UPDATE' || w === 'DELETE') return w;
+      return 'OTHER';
+    }
+    let toastTimer = null;
+    function showToast(msg, isErr) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.background = isErr ? '#ef4444' : '#10b981';
+      el.style.color = isErr ? '#fff' : '#04130d';
+      el.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 1800);
+    }
+    async function copyText(text, label) {
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(label || 'Copied to clipboard');
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast(label || 'Copied to clipboard');
+      }
+    }
+    function paramDisplay(p) {
+      if (!p || p.type === 'Null') return { type: 'NULL', val: 'NULL', raw: 'NULL' };
+      if (p.type === 'Json') {
+        const pretty = JSON.stringify(p.value, null, 2);
+        return { type: 'jsonb', val: pretty, raw: JSON.stringify(p.value) };
+      }
+      return { type: p.type.toLowerCase(), val: String(p.value), raw: String(p.value) };
+    }
+
+    // ---------- Application State ----------
+    const state = {
+      activeTab: 'flow',
+      selectedDb: '',
+      status: { enable_sql_runner: true, allow_write_queries: false, auth_required: false, max_query_rows: 500 },
+      paused: false,
+      pausedAtLatestId: 0,
+      newWhilePaused: 0,
+      pollMs: 1500,
+      pollTimer: null,
+      filters: { q: '', app: '', verb: '', errors_only: false, slow_only: false, cache: '', min_ms: '', tx_id: null, statement_hash: '' },
+      queries: [],
+      slowThresholdMs: 100,
+      selectedQueryId: null,
+      inspectorSqlMode: 'runnable',
+      diag: null,
+      pools: null,
+      catalog: null,
+      gridResult: null,
+      gridSort: { col: -1, dir: 1 },
+      gridFilter: '',
+      gridColWidths: [],
+      modalRawValue: '',
+      adminToken: sessionStorage.getItem('spectrapg_admin_token') || '',
+    };
+
+    // ---------- Tab Navigation ----------
+    function switchTab(tab) {
+      state.activeTab = tab;
+      document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+      document.querySelectorAll('.tab-view').forEach(v => v.classList.toggle('active', v.id === 'tab-' + tab));
+      if (tab === 'runner' && !state.catalog) loadCatalog();
+      if (tab === 'diagnostics' && state.diag) renderDiagnostics();
+      if (tab === 'pools' && state.pools) renderPools();
+    }
+    document.querySelectorAll('.nav-tab').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+
+    // ---------- Pause / Live Controls ----------
+    function setPaused(p) {
+      state.paused = p;
+      if (p) {
+        state.pausedAtLatestId = state.queries.length ? Math.max(...state.queries.map(q => q.id)) : 0;
+        state.newWhilePaused = 0;
+      } else {
+        state.newWhilePaused = 0;
+        fetchFlow();
+      }
+      renderPauseButton();
+    }
+    function renderPauseButton() {
+      const btn = document.getElementById('btn-pause');
+      const dot = document.getElementById('flow-dot');
+      const txt = document.getElementById('flow-status-txt');
+      if (state.paused) {
+        btn.className = 'btn btn-warn';
+        dot.className = 'dot dot-paused';
+        txt.textContent = state.newWhilePaused > 0 ? `PAUSED (+${state.newWhilePaused} new)` : 'PAUSED';
+      } else {
+        btn.className = 'btn btn-ok';
+        dot.className = 'dot dot-live';
+        txt.textContent = 'LIVE';
+      }
+    }
+    document.getElementById('btn-pause').addEventListener('click', () => setPaused(!state.paused));
+    document.getElementById('btn-refresh-now').addEventListener('click', () => { state.newWhilePaused = 0; fetchFlow(true); fetchPoolsAndDiag(); });
+    document.getElementById('poll-rate').addEventListener('change', (e) => {
+      state.pollMs = Number(e.target.value) || 1500;
+      restartPolling();
+    });
+
+    // ---------- Filters ----------
+    let searchDebounce = null;
+    document.getElementById('f-search').addEventListener('input', (e) => {
+      clearTimeout(searchDebounce);
+      searchDebounce = setTimeout(() => { state.filters.q = e.target.value; fetchFlow(true); renderActiveChips(); }, 180);
+    });
+    document.getElementById('f-app').addEventListener('change', (e) => { state.filters.app = e.target.value; fetchFlow(true); renderActiveChips(); });
+    document.getElementById('f-min-ms').addEventListener('input', (e) => {
+      clearTimeout(searchDebounce);
+      searchDebounce = setTimeout(() => { state.filters.min_ms = e.target.value; fetchFlow(true); renderActiveChips(); }, 200);
+    });
+    document.querySelectorAll('#f-verbs .pill').forEach(p => {
+      p.addEventListener('click', () => {
+        document.querySelectorAll('#f-verbs .pill').forEach(x => x.classList.remove('active'));
+        p.classList.add('active');
+        state.filters.verb = p.dataset.verb;
+        fetchFlow(true);
+        renderActiveChips();
+      });
+    });
+    document.getElementById('f-err').addEventListener('click', (e) => {
+      state.filters.errors_only = !state.filters.errors_only;
+      e.target.classList.toggle('active-err', state.filters.errors_only);
+      fetchFlow(true); renderActiveChips();
+    });
+    document.getElementById('f-slow').addEventListener('click', (e) => {
+      state.filters.slow_only = !state.filters.slow_only;
+      e.target.classList.toggle('active-warn', state.filters.slow_only);
+      fetchFlow(true); renderActiveChips();
+    });
+    document.getElementById('f-miss').addEventListener('click', (e) => {
+      state.filters.cache = state.filters.cache === 'miss' ? '' : 'miss';
+      e.target.classList.toggle('active', state.filters.cache === 'miss');
+      fetchFlow(true); renderActiveChips();
+    });
+    document.getElementById('btn-clear-filters').addEventListener('click', () => {
+      state.filters = { q: '', app: '', verb: '', errors_only: false, slow_only: false, cache: '', min_ms: '', tx_id: null, statement_hash: '' };
+      document.getElementById('f-search').value = '';
+      document.getElementById('f-app').value = '';
+      document.getElementById('f-min-ms').value = '';
+      document.querySelectorAll('#f-verbs .pill').forEach(x => x.classList.toggle('active', x.dataset.verb === ''));
+      document.getElementById('f-err').classList.remove('active-err');
+      document.getElementById('f-slow').classList.remove('active-warn');
+      document.getElementById('f-miss').classList.remove('active');
+      renderActiveChips();
+      fetchFlow(true);
+    });
+
+    function renderActiveChips() {
+      const wrap = document.getElementById('active-chip-wrap');
+      const chips = [];
+      if (state.filters.tx_id !== null) {
+        chips.push(`<span class="badge badge-info">tx:${Number(state.filters.tx_id)} <span style="cursor:pointer" onclick="clearChip('tx_id')">×</span></span>`);
+      }
+      if (state.filters.statement_hash) {
+        chips.push(`<span class="badge badge-info">hash:${esc(state.filters.statement_hash.slice(0,16))} <span style="cursor:pointer" onclick="clearChip('statement_hash')">×</span></span>`);
+      }
+      wrap.innerHTML = chips.join('');
+      const hasAny = !!(state.filters.q || state.filters.app || state.filters.verb || state.filters.errors_only || state.filters.slow_only || state.filters.cache || state.filters.min_ms || state.filters.tx_id !== null || state.filters.statement_hash);
+      document.getElementById('btn-clear-filters').style.display = hasAny ? 'inline-flex' : 'none';
+    }
+    window.clearChip = function(field) {
+      state.filters[field] = field === 'tx_id' ? null : '';
+      renderActiveChips();
+      fetchFlow(true);
+    };
+    window.filterByField = function(field, val) {
+      state.filters[field] = val;
+      renderActiveChips();
+      fetchFlow(true);
+    };
+
+    // ---------- API Fetching ----------
+    async function loadStatus() {
+      try {
+        const res = await fetch('/api/v1/status');
+        if (res.ok) {
+          state.status = await res.json();
+          if (state.status.auth_required) {
+            document.getElementById('btn-token').style.display = 'inline-flex';
+          }
+          if (state.status.allow_write_queries) {
+            document.getElementById('write-toggle-wrap').style.display = 'inline-flex';
+          }
+        }
+      } catch {}
+    }
+
+    document.getElementById('btn-token').addEventListener('click', () => {
+      const t = prompt('Enter SPECTRA_PG_ADMIN_TOKEN (stored in sessionStorage for this tab):', state.adminToken);
+      if (t !== null) {
+        state.adminToken = t.trim();
+        sessionStorage.setItem('spectrapg_admin_token', state.adminToken);
+        showToast(state.adminToken ? 'Admin token saved' : 'Admin token cleared');
+      }
+    });
+
+    async function fetchPoolsAndDiag() {
+      try {
+        const pools = await fetch('/api/v1/pools').then(r => r.json());
+        state.pools = pools;
+        const poolList = Array.isArray(pools.pools) ? pools.pools : [pools];
+        const dbNames = poolList.map(p => p.database).filter(Boolean);
+        const sel = document.getElementById('db-select');
+        const prevDb = state.selectedDb;
+        if (!state.selectedDb || !dbNames.includes(state.selectedDb)) {
+          state.selectedDb = dbNames[0] || '';
+        }
+        if (sel.options.length !== dbNames.length || Array.from(sel.options).some((o, i) => o.value !== dbNames[i])) {
+          sel.innerHTML = dbNames.map(n => `<option value="${esc(n)}" ${n === state.selectedDb ? 'selected' : ''}>${esc(n)}</option>`).join('');
+        }
+        if (prevDb && prevDb !== state.selectedDb) {
+          state.catalog = null;
+          if (state.activeTab === 'runner') loadCatalog();
+        }
+        document.getElementById('pill-pools').textContent = poolList.length;
+
+        const diagUrl = state.selectedDb ? `/api/v1/diagnostics?db=${encodeURIComponent(state.selectedDb)}` : '/api/v1/diagnostics';
+        const diag = await fetch(diagUrl).then(r => r.json());
+        state.diag = diag;
+
+        const alertCount = (diag.n_plus_one_alerts || []).length + (diag.idle_in_tx_alerts || []).length + (diag.bloat_alerts || []).length + (diag.recent_errors || []).length;
+        document.getElementById('pill-diag').textContent = alertCount;
+
+        renderKpis(pools, diag);
+        if (state.activeTab === 'diagnostics') renderDiagnostics();
+        if (state.activeTab === 'pools') renderPools();
+      } catch {}
+    }
+
+    async function fetchFlow(forceRender) {
+      if (!state.selectedDb) return;
+      const params = new URLSearchParams();
+      params.set('db', state.selectedDb);
+      params.set('limit', '250');
+      if (state.filters.q) params.set('q', state.filters.q);
+      if (state.filters.app) params.set('app', state.filters.app);
+      if (state.filters.verb) params.set('verb', state.filters.verb);
+      if (state.filters.errors_only) params.set('errors_only', 'true');
+      if (state.filters.slow_only) params.set('slow_only', 'true');
+      if (state.filters.cache) params.set('cache', state.filters.cache);
+      if (state.filters.min_ms) params.set('min_ms', state.filters.min_ms);
+      if (state.filters.tx_id !== null) params.set('tx_id', String(state.filters.tx_id));
+      if (state.filters.statement_hash) params.set('statement_hash', state.filters.statement_hash);
+
+      try {
+        const page = await fetch('/api/v1/queries?' + params.toString()).then(r => r.json());
+        if (!page || !Array.isArray(page.items)) return;
+
+        // Update app dropdown options
+        const appSel = document.getElementById('f-app');
+        const apps = page.distinct_apps || [];
+        const curApp = state.filters.app;
+        const desiredOpts = [''].concat(apps);
+        if (appSel.options.length !== desiredOpts.length || Array.from(appSel.options).some((o, i) => o.value !== desiredOpts[i])) {
+          appSel.innerHTML = `<option value="">All Apps</option>` + apps.map(a => `<option value="${esc(a)}" ${a === curApp ? 'selected' : ''}>${esc(a)}</option>`).join('');
+        }
+
+        if (state.paused && !forceRender) {
+          const latest = Number(page.latest_id) || 0;
+          if (latest > state.pausedAtLatestId) {
+            state.newWhilePaused = latest - state.pausedAtLatestId;
+            renderPauseButton();
+          }
+          return;
+        }
+
+        state.queries = page.items;
+        state.slowThresholdMs = Number(page.slow_query_ms) || 100;
+        document.getElementById('pill-flow').textContent = page.matched_count ?? page.items.length;
+        renderFlowTable();
+      } catch {}
+    }
+
+    function renderKpis(pools, diag) {
+      const totalQ = Number(diag.total_queries) || 0;
+      const hits = Number(diag.statement_cache_hits) || 0;
+      const hitPct = totalQ > 0 ? ((hits / totalQ) * 100).toFixed(1) + '%' : '0%';
+      const errs = Number(diag.total_errors) || 0;
+      const n1 = (diag.n_plus_one_alerts || []).length;
+      document.getElementById('kpi-strip').innerHTML = `
+        <div class="kpi"><div class="kpi-label">Active / Idle Backends</div><div class="kpi-val" style="color:var(--accent)">${Number(pools.active_backends)||0} / ${Number(pools.idle_backends)||0}</div></div>
+        <div class="kpi"><div class="kpi-label">Queries (${esc(state.selectedDb||'-')})</div><div class="kpi-val">${totalQ.toLocaleString()}</div></div>
+        <div class="kpi"><div class="kpi-label">Stmt Cache Hit Rate</div><div class="kpi-val" style="color:var(--ok)">${hitPct}</div></div>
+        <div class="kpi"><div class="kpi-label">Errors</div><div class="kpi-val" style="color:${errs>0?'var(--err)':'var(--muted)'}">${errs}</div></div>
+        <div class="kpi"><div class="kpi-label">N+1 Alerts</div><div class="kpi-val" style="color:${n1>0?'var(--warn)':'var(--muted)'}">${n1}</div></div>
+      `;
+    }
+
+    function renderFlowTable() {
+      const tbody = document.getElementById('flow-tbody');
+      if (!state.queries.length) {
+        tbody.innerHTML = `<tr><td colspan="10" class="empty-state">No queries match the current filter.</td></tr>`;
+        return;
+      }
+      const maxDur = Math.max(1000, ...state.queries.map(q => Number(q.duration_us) || 0));
+      const slowUs = state.slowThresholdMs * 1000;
+
+      tbody.innerHTML = state.queries.map(q => {
+        const verb = detectVerb(q.sql);
+        const dur = Number(q.duration_us) || 0;
+        const pct = Math.min(100, Math.max(2, Math.round((dur / maxDur) * 100)));
+        const barColor = q.error ? 'var(--err)' : (dur >= slowUs ? 'var(--warn)' : 'var(--accent)');
+        const isSel = q.id === state.selectedQueryId;
+        const paramCount = (q.params || []).length;
+        const displaySql = q.reconstructed_sql || q.sql || '';
+        return `
+          <tr class="flow-row ${isSel ? 'selected' : ''} ${q.error ? 'row-err' : ''}" data-qid="${Number(q.id)}">
+            <td class="mono" style="color:var(--muted)">#${Number(q.id)}</td>
+            <td class="mono" style="color:var(--muted)">${esc(fmtTime(q.timestamp_ms))}</td>
+            <td class="mono" style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(q.application_name)}">${esc(q.application_name || '-')}</td>
+            <td class="mono verb-${verb}" style="font-weight:700;">${verb}</td>
+            <td>
+              <div class="wf-bar-wrap">
+                <span class="mono" style="min-width:56px;color:${q.error?'var(--err)':(dur>=slowUs?'var(--warn)':'var(--text)')}">${fmtDuration(dur)}</span>
+                <div class="wf-track"><div class="wf-fill" style="width:${pct}%;background:${barColor}"></div></div>
+              </div>
+            </td>
+            <td class="mono">${Number(q.rows_returned)||0}</td>
+            <td>${paramCount > 0 ? `<span class="badge badge-info">${paramCount}</span>` : `<span style="color:#475569">0</span>`}</td>
+            <td>${q.cache_hit ? '<span class="badge badge-ok">HIT</span>' : '<span class="badge badge-muted">MISS</span>'}</td>
+            <td>
+              <div style="display:flex;align-items:center;gap:6px;">
+                ${q.error ? `<span class="badge badge-err" title="${esc(q.error.message)}">ERR ${esc(q.error.code)}</span>` : ''}
+                ${q.correlation ? `<span class="badge badge-info" title="Trace: ${esc(q.correlation.trace_id)}">${esc(q.correlation.operation_name)}</span>` : ''}
+                <span class="sql-preview" title="${esc(displaySql)}">${esc(displaySql)}</span>
+              </div>
+            </td>
+            <td>
+              <div style="display:flex;gap:4px;">
+                <button class="btn btn-xs" onclick="event.stopPropagation();copyQueryById(${Number(q.id)})" title="Copy Runnable SQL">Copy</button>
+                <button class="btn btn-xs btn-primary" onclick="event.stopPropagation();openInRunnerById(${Number(q.id)}, false)" title="Open in SQL Runner & Run">Run</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      tbody.querySelectorAll('tr.flow-row').forEach(tr => {
+        tr.addEventListener('click', () => {
+          const qid = Number(tr.dataset.qid);
+          selectQuery(qid);
+        });
+      });
+    }
+
+    function getQueryById(id) {
+      return state.queries.find(q => q.id === id);
+    }
+    window.copyQueryById = function(id) {
+      const q = getQueryById(id);
+      if (q) copyText(q.reconstructed_sql || q.sql, 'Runnable SQL copied');
+    };
+    window.openInRunnerById = function(id, explain) {
+      const q = getQueryById(id);
+      if (!q) return;
+      const baseSql = q.reconstructed_sql || q.sql;
+      openSqlInRunner(explain ? `EXPLAIN (ANALYZE, BUFFERS)\n${baseSql}` : baseSql, true);
+    };
+
+    function openSqlInRunner(sql, autoRun) {
+      document.getElementById('sql-editor').value = sql;
+      switchTab('runner');
+      if (autoRun) executeRunnerSql(false);
+    }
+
+    // ---------- Query Inspector Drawer ----------
+    function selectQuery(id) {
+      state.selectedQueryId = id;
+      if (document.getElementById('chk-autopause').checked && !state.paused) {
+        setPaused(true);
+      }
+      renderFlowTable();
+      renderInspector();
+    }
+
+    function renderInspector() {
+      const panel = document.getElementById('inspector');
+      const q = getQueryById(state.selectedQueryId);
+      if (!q) {
+        panel.classList.remove('open');
+        return;
+      }
+      panel.classList.add('open');
+      document.getElementById('ins-title').textContent = `Query #${Number(q.id)}`;
+      document.getElementById('ins-status').innerHTML = q.error
+        ? `<span class="badge badge-err">ERROR ${esc(q.error.code)}</span>`
+        : (q.is_slow ? `<span class="badge badge-warn">SLOW ${fmtDuration(q.duration_us)}</span>` : `<span class="badge badge-ok">${fmtDuration(q.duration_us)}</span>`);
+
+      const runnableSql = q.reconstructed_sql || q.sql || '';
+      const rawSql = q.sql || '';
+      const shownSql = state.inspectorSqlMode === 'runnable' ? runnableSql : rawSql;
+      const params = q.params || [];
+
+      const paramsHtml = params.length
+        ? `<table><thead><tr><th style="width:44px;">$N</th><th style="width:82px;">Type</th><th>Value</th><th style="width:54px;"></th></tr></thead><tbody>` +
+          params.map((p, idx) => {
+            const d = paramDisplay(p);
+            return `<tr>
+              <td class="mono" style="color:var(--cyan);font-weight:700;">$${idx + 1}</td>
+              <td><span class="badge badge-muted">${esc(d.type)}</span></td>
+              <td class="mono" style="word-break:break-all;white-space:pre-wrap;max-height:100px;">${esc(d.val)}</td>
+              <td><button class="btn btn-xs" onclick="copyParam(${Number(q.id)}, ${idx})">Copy</button></td>
+            </tr>`;
+          }).join('') + `</tbody></table>`
+        : `<div style="color:var(--muted);font-size:12px;">No bind parameters (simple query or 0 params).</div>`;
+
+      const errHtml = q.error ? `
+        <div style="background:var(--err-soft);border:1px solid rgba(239,68,68,0.45);border-radius:8px;padding:10px;">
+          <div style="font-weight:700;color:#fca5a5;margin-bottom:4px;">PostgreSQL ${esc(q.error.severity)} [${esc(q.error.code)}]</div>
+          <div class="mono" style="color:#fee2e2;">${esc(q.error.message)}</div>
+          ${q.error.detail ? `<div class="mono" style="color:#fecaca;margin-top:4px;font-size:11px;">Detail: ${esc(q.error.detail)}</div>` : ''}
+          ${q.error.hint ? `<div class="mono" style="color:#fde68a;margin-top:4px;font-size:11px;">Hint: ${esc(q.error.hint)}</div>` : ''}
+        </div>` : '';
+
+      document.getElementById('ins-body').innerHTML = `
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-primary btn-xs" onclick="openInRunnerById(${Number(q.id)}, false)">▶ Run in Grid</button>
+          <button class="btn btn-xs" onclick="openInRunnerById(${Number(q.id)}, true)">EXPLAIN in Grid</button>
+          <button class="btn btn-xs" onclick="copyQueryById(${Number(q.id)})">Copy Runnable SQL</button>
+          <button class="btn btn-xs" onclick="copyRawById(${Number(q.id)})">Copy Template</button>
+          ${params.length ? `<button class="btn btn-xs" onclick="copyParamsJson(${Number(q.id)})">Copy Params JSON</button>` : ''}
+        </div>
+
+        ${errHtml}
+
+        <div>
+          <div class="section-title">
+            <span>SQL Statement</span>
+            <div class="pill-group">
+              <button class="pill ${state.inspectorSqlMode==='runnable'?'active':''}" onclick="setInspectorSqlMode('runnable')">Runnable</button>
+              <button class="pill ${state.inspectorSqlMode==='template'?'active':''}" onclick="setInspectorSqlMode('template')">Template ($1)</button>
+            </div>
+          </div>
+          <pre class="code-box">${esc(shownSql)}</pre>
+        </div>
+
+        <div>
+          <div class="section-title"><span>Bind Parameters (${params.length})</span></div>
+          ${paramsHtml}
+        </div>
+
+        <div>
+          <div class="section-title"><span>Execution Metadata</span></div>
+          <div class="meta-grid">
+            <div class="meta-item"><div class="meta-k">Database / User</div><div class="meta-v">${esc(q.database)} / ${esc(q.user)}</div></div>
+            <div class="meta-item"><div class="meta-k">Application</div><div class="meta-v">${esc(q.application_name || '-')}</div></div>
+            <div class="meta-item"><div class="meta-k">Duration</div><div class="meta-v">${fmtDuration(q.duration_us)} (${Number(q.duration_us)}µs)</div></div>
+            <div class="meta-item"><div class="meta-k">Rows / Wire Bytes</div><div class="meta-v">${Number(q.rows_returned)||0} rows · ${fmtBytes(q.wire_bytes)}</div></div>
+            <div class="meta-item"><div class="meta-k">Transaction ID</div><div class="meta-v">${q.tx_id != null ? `<span class="clickable-filter" onclick="filterByField('tx_id', ${Number(q.tx_id)})">tx #${Number(q.tx_id)} (filter)</span>` : 'autocommit'}</div></div>
+            <div class="meta-item"><div class="meta-k">Statement Hash</div><div class="meta-v">${q.statement_hash ? `<span class="clickable-filter" onclick="filterByField('statement_hash', '${esc(q.statement_hash)}')">${esc(q.statement_hash)}</span>` : '-'}</div></div>
+            <div class="meta-item"><div class="meta-k">Client / Peer</div><div class="meta-v">#${Number(q.client_id)||0} · ${esc(q.peer_addr)}</div></div>
+            <div class="meta-item"><div class="meta-k">Correlation</div><div class="meta-v">${q.correlation ? `${esc(q.correlation.operation_name)} (${esc(q.correlation.match_method)})` : '-'}</div></div>
+          </div>
+        </div>
+      `;
+    }
+
+    window.setInspectorSqlMode = function(mode) { state.inspectorSqlMode = mode; renderInspector(); };
+    window.copyRawById = function(id) { const q = getQueryById(id); if (q) copyText(q.sql, 'Template SQL copied'); };
+    window.copyParamsJson = function(id) { const q = getQueryById(id); if (q) copyText(JSON.stringify(q.params || [], null, 2), 'Params JSON copied'); };
+    window.copyParam = function(id, idx) {
+      const q = getQueryById(id);
+      if (q && q.params && q.params[idx] !== undefined) copyText(paramDisplay(q.params[idx]).raw, `Param $${idx+1} copied`);
+    };
+    document.getElementById('ins-close').addEventListener('click', () => {
+      state.selectedQueryId = null;
+      document.getElementById('inspector').classList.remove('open');
+      renderFlowTable();
+    });
+
+    // ---------- Schema Browser (Catalog) ----------
+    async function loadCatalog() {
+      if (!state.selectedDb) return;
+      const list = document.getElementById('schema-list');
+      list.innerHTML = `<div class="empty-state">Loading schema...</div>`;
+      try {
+        const res = await fetch(`/api/v1/catalog?db=${encodeURIComponent(state.selectedDb)}`);
+        if (!res.ok) throw new Error('Catalog unavailable');
+        state.catalog = await res.json();
+        renderSchemaSidebar();
+      } catch {
+        list.innerHTML = `<div class="empty-state">Catalog not loaded yet.</div>`;
+      }
+    }
+    function renderSchemaSidebar() {
+      const list = document.getElementById('schema-list');
+      const filter = (document.getElementById('schema-filter').value || '').toLowerCase();
+      const tablesMap = (state.catalog && state.catalog.tables) ? state.catalog.tables : {};
+      const entries = Object.values(tablesMap).filter(t => !filter || String(t.name || '').toLowerCase().includes(filter));
+      entries.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+      if (!entries.length) {
+        list.innerHTML = `<div class="empty-state">No tables found.</div>`;
+        return;
+      }
+      list.innerHTML = entries.map(t => {
+        const schema = t.schema || 'public';
+        const pks = new Set(t.primary_keys || []);
+        const fks = new Set((t.foreign_keys || []).map(fk => fk.source_column));
+        const cols = (t.columns || []).map(c => `
+          <div class="schema-col">
+            <span>${esc(c.name)} ${pks.has(c.name)?'<span style="color:var(--warn)">PK</span>':''}${fks.has(c.name)?'<span style="color:var(--cyan)">FK</span>':''}</span>
+            <span style="color:#64748b">${esc(c.pg_type || '')}</span>
+          </div>`).join('');
+        return `
+          <div class="schema-tbl">
+            <div class="schema-tbl-head" onclick="this.parentElement.classList.toggle('open')">
+              <span>${esc(t.name)}</span>
+              <button class="btn btn-xs" onclick="event.stopPropagation();insertSelect('${esc(schema)}','${esc(t.name)}')">Query</button>
+            </div>
+            <div class="schema-cols">${cols || '<div class="schema-col">No columns</div>'}</div>
+          </div>`;
+      }).join('');
+    }
+    window.insertSelect = function(schema, table) {
+      const q = `SELECT * FROM "${schema}"."${table}" LIMIT 100;`;
+      document.getElementById('sql-editor').value = q;
+      executeRunnerSql(false);
+    };
+    document.getElementById('schema-filter').addEventListener('input', renderSchemaSidebar);
+    document.getElementById('btn-reload-catalog').addEventListener('click', loadCatalog);
+
+    // ---------- SQL Runner & Zero-Dependency Interactive Data Grid ----------
+    function loadHistory() {
+      try { return JSON.parse(localStorage.getItem('spectrapg_sql_history') || '[]'); } catch { return []; }
+    }
+    function saveHistory(sql) {
+      const clean = sql.trim();
+      if (!clean) return;
+      let h = loadHistory().filter(x => x !== clean);
+      h.unshift(clean);
+      h = h.slice(0, 20);
+      localStorage.setItem('spectrapg_sql_history', JSON.stringify(h));
+      renderHistoryDropdown();
+    }
+    function renderHistoryDropdown() {
+      const sel = document.getElementById('runner-history');
+      const h = loadHistory();
+      sel.innerHTML = `<option value="">Recent History (${h.length})...</option>` +
+        h.map((s, i) => `<option value="${i}">${esc(s.replace(/\s+/g, ' ').slice(0, 64))}</option>`).join('');
+    }
+    document.getElementById('runner-history').addEventListener('change', (e) => {
+      const idx = e.target.value;
+      if (idx !== '') {
+        const h = loadHistory();
+        if (h[Number(idx)]) document.getElementById('sql-editor').value = h[Number(idx)];
+        e.target.value = '';
+      }
+    });
+
+    document.getElementById('chk-allow-writes').addEventListener('change', (e) => {
+      const badge = document.getElementById('badge-ro-mode');
+      if (e.target.checked) {
+        badge.className = 'badge badge-err';
+        badge.textContent = '⚠ READ-WRITE';
+      } else {
+        badge.className = 'badge badge-ok';
+        badge.textContent = '🔒 READ-ONLY';
+      }
+    });
+
+    async function executeRunnerSql(asExplain) {
+      const editor = document.getElementById('sql-editor');
+      let sql = editor.value.trim();
+      if (!sql) { showToast('Enter a SQL query first', true); return; }
+      if (asExplain && !/^EXPLAIN\b/i.test(sql)) {
+        sql = 'EXPLAIN (ANALYZE, BUFFERS)\n' + sql;
+      }
+      saveHistory(sql);
+
+      const allowWrites = state.status.allow_write_queries && document.getElementById('chk-allow-writes').checked;
+      const readOnly = !allowWrites;
+      const maxRows = Number(document.getElementById('runner-max-rows').value) || 500;
+      const meta = document.getElementById('grid-meta');
+      meta.innerHTML = `<span class="badge badge-info">Running against ${esc(state.selectedDb)}...</span>`;
+
+      const headers = { 'content-type': 'application/json' };
+      if (state.adminToken) headers['authorization'] = 'Bearer ' + state.adminToken;
+
+      try {
+        const resp = await fetch(`/api/v1/query?db=${encodeURIComponent(state.selectedDb)}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ sql, read_only: readOnly, max_rows: maxRows }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          meta.innerHTML = `<span class="badge badge-err">HTTP ${resp.status}</span> <span class="mono" style="color:#fca5a5">${esc(data.error || 'Query failed')}</span>`;
+          document.getElementById('grid-scroll').innerHTML = `<div class="empty-state" style="color:#fca5a5">${esc(data.error || 'Query failed')}</div>`;
+          return;
+        }
+        state.gridResult = data;
+        state.gridSort = { col: -1, dir: 1 };
+        state.gridFilter = '';
+        document.getElementById('grid-filter').value = '';
+        state.gridColWidths = (data.columns || []).map(c => Math.max(120, Math.min(280, (c.name.length + 6) * 9)));
+        renderDataGrid();
+      } catch (err) {
+        meta.innerHTML = `<span class="badge badge-err">Network Error</span> <span class="mono">${esc(err.message)}</span>`;
+      }
+    }
+
+    document.getElementById('btn-run-sql').addEventListener('click', () => executeRunnerSql(false));
+    document.getElementById('btn-run-explain').addEventListener('click', () => executeRunnerSql(true));
+    document.getElementById('sql-editor').addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        executeRunnerSql(false);
+      }
+    });
+    document.getElementById('grid-filter').addEventListener('input', (e) => {
+      state.gridFilter = e.target.value.toLowerCase();
+      renderDataGrid();
+    });
+
+    function isNumericPgType(t) {
+      return ['int2','int4','int8','float4','float8','numeric','oid'].includes(t);
+    }
+    function isJsonPgType(t) {
+      return t === 'json' || t === 'jsonb';
+    }
+
+    function getFilteredSortedRows() {
+      const res = state.gridResult;
+      if (!res || !Array.isArray(res.rows)) return [];
+      let rows = res.rows.map((r, idx) => ({ idx: idx + 1, cells: r }));
+      if (state.gridFilter) {
+        rows = rows.filter(r => r.cells.some(c => c !== null && String(c).toLowerCase().includes(state.gridFilter)));
+      }
+      if (state.gridSort.col >= 0 && res.columns[state.gridSort.col]) {
+        const colIdx = state.gridSort.col;
+        const dir = state.gridSort.dir;
+        const colType = res.columns[colIdx].type_name;
+        const numeric = isNumericPgType(colType);
+        rows.sort((a, b) => {
+          const av = a.cells[colIdx], bv = b.cells[colIdx];
+          if (av === null && bv === null) return 0;
+          if (av === null) return 1;
+          if (bv === null) return -1;
+          if (numeric) return (Number(av) - Number(bv)) * dir;
+          return String(av).localeCompare(String(bv)) * dir;
+        });
+      }
+      return rows;
+    }
+
+    function renderDataGrid() {
+      const res = state.gridResult;
+      const meta = document.getElementById('grid-meta');
+      const scroll = document.getElementById('grid-scroll');
+      const filterInput = document.getElementById('grid-filter');
+      const btnCsv = document.getElementById('btn-export-csv');
+      const btnJson = document.getElementById('btn-export-json');
+
+      if (!res) return;
+      if (res.error) {
+        filterInput.style.display = 'none'; btnCsv.style.display = 'none'; btnJson.style.display = 'none';
+        meta.innerHTML = `<span class="badge badge-err">PG ${esc(res.error.code)}</span> <span class="mono">${fmtDuration(res.duration_us)}</span>`;
+        scroll.innerHTML = `
+          <div style="padding:18px;">
+            <div style="background:var(--err-soft);border:1px solid rgba(239,68,68,0.45);border-radius:8px;padding:14px;">
+              <div style="font-weight:700;color:#fca5a5;margin-bottom:6px;">${esc(res.error.severity)} [${esc(res.error.code)}]</div>
+              <div class="mono" style="color:#fee2e2;white-space:pre-wrap;">${esc(res.error.message)}</div>
+              ${res.error.detail ? `<div class="mono" style="color:#fecaca;margin-top:6px;">Detail: ${esc(res.error.detail)}</div>` : ''}
+              ${res.error.hint ? `<div class="mono" style="color:#fde68a;margin-top:6px;">Hint: ${esc(res.error.hint)}</div>` : ''}
+            </div>
+          </div>`;
+        return;
+      }
+
+      const cols = res.columns || [];
+      const rows = getFilteredSortedRows();
+      const hasRows = cols.length > 0;
+      filterInput.style.display = hasRows ? 'inline-block' : 'none';
+      btnCsv.style.display = hasRows ? 'inline-flex' : 'none';
+      btnJson.style.display = hasRows ? 'inline-flex' : 'none';
+
+      meta.innerHTML = `
+        <span class="badge badge-ok">${esc(res.command_tag || 'OK')}</span>
+        <span class="mono">${fmtDuration(res.duration_us)}</span>
+        <span class="mono" style="color:var(--muted)">${rows.length}${state.gridFilter ? ' / ' + res.row_count : ''} rows · ${cols.length} cols</span>
+        ${res.read_only ? '<span class="badge badge-muted">READ-ONLY</span>' : '<span class="badge badge-err">COMMITTED</span>'}
+        ${res.truncated ? `<span class="badge badge-warn">TRUNCATED (${Number(res.total_rows_seen)} seen, capped at ${Number(res.row_count)})</span>` : ''}
+      `;
+
+      if (!cols.length) {
+        scroll.innerHTML = `<div class="empty-state">Statement executed (${esc(res.command_tag || 'OK')}) — no rows returned.</div>`;
+        return;
+      }
+
+      const headerCells = `<th class="rownum-col">#</th>` + cols.map((c, i) => {
+        const w = state.gridColWidths[i] || 150;
+        const arrow = state.gridSort.col === i ? (state.gridSort.dir === 1 ? ' ▲' : ' ▼') : '';
+        return `<th style="width:${w}px;" data-col="${i}" onclick="sortGridCol(${i})">
+          <div>${esc(c.name)}${arrow}</div>
+          <span class="col-type">${esc(c.type_name)}</span>
+          <div class="resizer" data-rcol="${i}" onclick="event.stopPropagation()"></div>
+        </th>`;
+      }).join('');
+
+      const bodyRows = rows.map(r => {
+        const tds = r.cells.map((val, ci) => {
+          const t = cols[ci] ? cols[ci].type_name : '';
+          if (val === null || val === undefined) {
+            return `<td class="cell-null" onclick="copyText('NULL','Copied NULL')">NULL</td>`;
+          }
+          if (isJsonPgType(t) || ((val.startsWith('{') && val.endsWith('}')) || (val.startsWith('[') && val.endsWith(']')))) {
+            return `<td class="cell-json" title="Click to inspect JSON" onclick="openJsonModal(${r.idx - 1}, ${ci})">${esc(val)}</td>`;
+          }
+          const cls = isNumericPgType(t) ? 'cell-num' : (t === 'bool' ? 'cell-bool' : '');
+          return `<td class="${cls}" title="${esc(val)}" onclick="copyGridCell(${r.idx - 1}, ${ci})">${esc(val)}</td>`;
+        }).join('');
+        return `<tr><td class="rownum-col">${r.idx}</td>${tds}</tr>`;
+      }).join('');
+
+      scroll.innerHTML = `<table class="data-grid"><thead><tr>${headerCells}</tr></thead><tbody>${bodyRows}</tbody></table>`;
+
+      // Attach drag-resize handlers
+      scroll.querySelectorAll('.resizer').forEach(handle => {
+        handle.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          const ci = Number(handle.dataset.rcol);
+          const startX = e.clientX;
+          const startW = state.gridColWidths[ci] || 150;
+          const th = handle.parentElement;
+          function onMove(ev) {
+            const nw = Math.max(60, startW + (ev.clientX - startX));
+            state.gridColWidths[ci] = nw;
+            th.style.width = nw + 'px';
+          }
+          function onUp() {
+            window.removeEventListener('mousemove', onMove);
+            window.removeEventListener('mouseup', onUp);
+          }
+          window.addEventListener('mousemove', onMove);
+          window.addEventListener('mouseup', onUp);
+        });
+      });
+    }
+
+    window.sortGridCol = function(ci) {
+      if (state.gridSort.col === ci) {
+        state.gridSort.dir *= -1;
+      } else {
+        state.gridSort = { col: ci, dir: 1 };
+      }
+      renderDataGrid();
+    };
+    window.copyGridCell = function(rowIdx, colIdx) {
+      const val = state.gridResult?.rows?.[rowIdx]?.[colIdx];
+      if (val !== undefined && val !== null) copyText(String(val), 'Cell copied');
+    };
+    window.openJsonModal = function(rowIdx, colIdx) {
+      const val = state.gridResult?.rows?.[rowIdx]?.[colIdx];
+      const colName = state.gridResult?.columns?.[colIdx]?.name || 'Value';
+      let pretty = String(val ?? '');
+      try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch {}
+      state.modalRawValue = pretty;
+      document.getElementById('modal-title').textContent = `${colName} (Row #${rowIdx + 1})`;
+      document.getElementById('modal-pre').textContent = pretty;
+      document.getElementById('json-modal').classList.add('open');
+    };
+    document.getElementById('modal-close').addEventListener('click', () => document.getElementById('json-modal').classList.remove('open'));
+    document.getElementById('modal-copy').addEventListener('click', () => copyText(state.modalRawValue, 'JSON copied'));
+    document.getElementById('json-modal').addEventListener('click', (e) => {
+      if (e.target.id === 'json-modal') e.target.classList.remove('open');
+    });
+
+    function downloadFile(filename, content, mime) {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = filename; a.click();
+      URL.revokeObjectURL(url);
+    }
+    document.getElementById('btn-export-csv').addEventListener('click', () => {
+      const res = state.gridResult;
+      if (!res || !res.columns) return;
+      const csvCell = v => v === null || v === undefined ? '' : '"' + String(v).replace(/"/g, '""') + '"';
+      const lines = [res.columns.map(c => csvCell(c.name)).join(',')];
+      for (const r of getFilteredSortedRows()) {
+        lines.push(r.cells.map(csvCell).join(','));
+      }
+      downloadFile(`spectrapg-${state.selectedDb || 'query'}.csv`, lines.join('\n'), 'text/csv;charset=utf-8');
+    });
+    document.getElementById('btn-export-json').addEventListener('click', () => {
+      const res = state.gridResult;
+      if (!res || !res.columns) return;
+      const objs = getFilteredSortedRows().map(r => {
+        const o = {};
+        res.columns.forEach((c, i) => { o[c.name] = r.cells[i]; });
+        return o;
+      });
+      downloadFile(`spectrapg-${state.selectedDb || 'query'}.json`, JSON.stringify(objs, null, 2), 'application/json');
+    });
+
+    // ---------- Diagnostics Tab ----------
+    function renderDiagnostics() {
+      const d = state.diag || {};
+      const n1 = d.n_plus_one_alerts || [];
+      const errs = d.recent_errors || [];
+      const idle = d.idle_in_tx_alerts || [];
+      const bloat = d.bloat_alerts || [];
+      const explains = d.shadow_explain_candidates || [];
+
+      document.getElementById('diag-content').innerHTML = `
+        <div class="panel">
+          <h3><span>N+1 Query Burst Alerts</span><span class="badge ${n1.length?'badge-warn':'badge-muted'}">${n1.length}</span></h3>
+          <table><thead><tr><th>App</th><th>Hash</th><th>Count</th><th>Total Time</th><th>SQL &amp; Recommendation</th></tr></thead><tbody>
+            ${n1.map(a => `<tr>
+              <td class="mono">${esc(a.application_name)}</td>
+              <td class="mono">${esc(a.statement_hash)}</td>
+              <td><span class="badge badge-warn">${Number(a.execution_count)||0}x</span></td>
+              <td class="mono">${fmtDuration(a.total_duration_us)}</td>
+              <td><div class="mono">${esc(a.sql_template)}</div><div style="color:#38bdf8;margin-top:4px">${esc(a.recommendation)}</div></td>
+            </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">No N+1 bursts detected.</td></tr>'}
+          </tbody></table>
+        </div>
+
+        <div class="panel">
+          <h3><span>Recent Query Errors</span><span class="badge ${errs.length?'badge-err':'badge-muted'}">${errs.length}</span></h3>
+          <table><thead><tr><th>Time</th><th>App</th><th>Code</th><th>Message &amp; Reconstructed SQL</th><th>Action</th></tr></thead><tbody>
+            ${errs.slice().reverse().map((e, i) => `<tr>
+              <td class="mono">${esc(fmtTime(e.timestamp_ms))}</td>
+              <td class="mono">${esc(e.application_name)}</td>
+              <td><span class="badge badge-err">${esc(e.error?.code)}</span></td>
+              <td><div style="color:#fca5a5">${esc(e.error?.message)}</div><div class="mono" style="color:var(--muted);margin-top:4px">${esc(e.reconstructed_sql)}</div></td>
+              <td><button class="btn btn-xs" onclick="openRawSqlInRunner(${i}, 'err')">Inspect</button></td>
+            </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">No recent errors.</td></tr>'}
+          </tbody></table>
+        </div>
+
+        <div class="panel">
+          <h3><span>Shadow EXPLAIN Candidates (Slow SELECTs)</span><span class="badge ${explains.length?'badge-info':'badge-muted'}">${explains.length}</span></h3>
+          <table><thead><tr><th>Time</th><th>Duration</th><th>EXPLAIN SQL</th><th>Action</th></tr></thead><tbody>
+            ${explains.slice().reverse().map((x, i) => `<tr>
+              <td class="mono">${esc(fmtTime(x.timestamp_ms))}</td>
+              <td class="mono" style="color:var(--warn)">${fmtDuration(x.duration_us)}</td>
+              <td class="mono" style="word-break:break-all">${esc(x.explain_sql)}</td>
+              <td><button class="btn btn-xs btn-primary" onclick="openRawSqlInRunner(${i}, 'explain')">Run EXPLAIN</button></td>
+            </tr>`).join('') || '<tr><td colspan="4" style="color:var(--muted)">No slow SELECT candidates recorded.</td></tr>'}
+          </tbody></table>
+        </div>
+
+        <div class="panel">
+          <h3><span>Idle-in-Transaction Bottlenecks</span><span class="badge ${idle.length?'badge-warn':'badge-muted'}">${idle.length}</span></h3>
+          <table><thead><tr><th>Time</th><th>App</th><th>TX ID</th><th>Idle Duration</th><th>Subsequent SQL</th></tr></thead><tbody>
+            ${idle.slice().reverse().map(a => `<tr>
+              <td class="mono">${esc(fmtTime(a.timestamp_ms))}</td>
+              <td class="mono">${esc(a.application_name)}</td>
+              <td class="mono">#${Number(a.tx_id)}</td>
+              <td><span class="badge badge-warn">${Number(a.idle_duration_ms)}ms</span></td>
+              <td class="mono">${esc(a.subsequent_sql)}</td>
+            </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">No idle-in-transaction bottlenecks detected.</td></tr>'}
+          </tbody></table>
+        </div>
+
+        <div class="panel">
+          <h3><span>DataRow Payload Bloat Alerts</span><span class="badge ${bloat.length?'badge-warn':'badge-muted'}">${bloat.length}</span></h3>
+          <table><thead><tr><th>Column</th><th>Column Bytes</th><th>Total Wire</th><th>Rows</th><th>SQL</th></tr></thead><tbody>
+            ${bloat.slice().reverse().map(b => `<tr>
+              <td class="mono" style="color:var(--warn)">${esc(b.column_name)}</td>
+              <td class="mono">${fmtBytes(b.column_bytes)}</td>
+              <td class="mono">${fmtBytes(b.total_wire_bytes)}</td>
+              <td class="mono">${Number(b.rows_returned)||0}</td>
+              <td class="mono">${esc(b.sql)}</td>
+            </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">No payload bloat alerts detected.</td></tr>'}
+          </tbody></table>
+        </div>
+      `;
+    }
+    window.openRawSqlInRunner = function(revIdx, kind) {
+      if (!state.diag) return;
+      if (kind === 'err') {
+        const list = (state.diag.recent_errors || []).slice().reverse();
+        if (list[revIdx]) openSqlInRunner(list[revIdx].reconstructed_sql, false);
+      } else if (kind === 'explain') {
+        const list = (state.diag.shadow_explain_candidates || []).slice().reverse();
+        if (list[revIdx]) openSqlInRunner(list[revIdx].explain_sql, true);
+      }
+    };
+
+    // ---------- Pools Tab ----------
+    function renderPools() {
+      const pools = state.pools || {};
+      const list = Array.isArray(pools.pools) ? pools.pools : [pools];
+      document.getElementById('pools-content').innerHTML = `
+        <div class="panel">
+          <h3><span>Isolated Database Pools</span><span class="badge badge-ok">${list.length} configured</span></h3>
+          <table>
+            <thead><tr><th>Database</th><th>Mode</th><th>Backends (Active / Idle / Max)</th><th>Utilization</th><th>Clients (Active / Wait)</th><th>Queries</th><th>Cache Hits</th><th>Status</th></tr></thead>
+            <tbody>
+              ${list.map(p => {
+                const act = Number(p.active_backends)||0, max = Math.max(1, Number(p.max_pool_size)||1);
+                const pct = Math.min(100, Math.round((act / max) * 100));
+                const color = pct >= 85 ? 'var(--err)' : (pct >= 60 ? 'var(--warn)' : 'var(--ok)');
+                return `<tr>
+                  <td class="mono" style="font-weight:700">${esc(p.database)}</td>
+                  <td class="mono">${esc(p.pool_mode)}</td>
+                  <td class="mono">${act} / ${Number(p.idle_backends)||0} / ${max}</td>
+                  <td><div class="wf-bar-wrap"><span class="mono" style="min-width:34px">${pct}%</span><div class="wf-track"><div class="wf-fill" style="width:${pct}%;background:${color}"></div></div></div></td>
+                  <td class="mono">${Number(p.active_clients)||0} / ${Number(p.waiting_clients)||0}</td>
+                  <td class="mono">${(Number(p.total_queries)||0).toLocaleString()}</td>
+                  <td class="mono">${(Number(p.total_statement_cache_hits)||0).toLocaleString()}</td>
+                  <td>${p.paused ? '<span class="badge badge-warn">PAUSED</span>' : '<span class="badge badge-ok">ACTIVE</span>'}</td>
+                </tr>`;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>`;
+    }
+
+    // ---------- Global Events & Polling ----------
+    document.getElementById('db-select').addEventListener('change', (e) => {
+      state.selectedDb = e.target.value;
+      state.catalog = null;
+      state.selectedQueryId = null;
+      document.getElementById('inspector').classList.remove('open');
+      fetchPoolsAndDiag();
+      fetchFlow(true);
+      if (state.activeTab === 'runner') loadCatalog();
+    });
+
+    window.addEventListener('keydown', (e) => {
+      const tag = (e.target && e.target.tagName) || '';
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+      if (e.key === 'Escape') {
+        document.getElementById('json-modal').classList.remove('open');
+        state.selectedQueryId = null;
+        document.getElementById('inspector').classList.remove('open');
+        renderFlowTable();
+        return;
+      }
+      if (typing) return;
+      if (e.code === 'Space' && state.activeTab === 'flow') {
+        e.preventDefault();
+        setPaused(!state.paused);
+      } else if (e.key === '1') switchTab('flow');
+      else if (e.key === '2') switchTab('runner');
+      else if (e.key === '3') switchTab('diagnostics');
+      else if (e.key === '4') switchTab('pools');
+    });
+
+    function restartPolling() {
+      clearInterval(state.pollTimer);
+      state.pollTimer = setInterval(async () => {
+        await fetchPoolsAndDiag();
+        await fetchFlow(false);
+      }, state.pollMs);
+    }
+
+    (async function init() {
+      renderHistoryDropdown();
+      await loadStatus();
+      await fetchPoolsAndDiag();
+      await fetchFlow(true);
+      restartPolling();
+    })();
+  </script>
+</body>
+</html>
