@@ -1,3 +1,5 @@
+pub mod admin_ui;
+
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -6,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use spectrapg_catalog::{CatalogCache, CatalogRegistry};
 use spectrapg_observe::{
-    ObservabilityEngine, ObserveConfig, ObserveRegistry, PoolPrometheusStat,
+    ObservabilityEngine, ObserveConfig, ObserveRegistry, PoolPrometheusStat, QueryFilter,
 };
-use spectrapg_pool::{PoolConfig, PoolMode, PoolRouter, TransactionPool};
+use spectrapg_pool::{AdminQueryOptions, PoolConfig, PoolMode, PoolRouter, TransactionPool};
 use spectrapg_rest::{
     RestConfig, RestDatabaseTarget, handle_rest_request, handle_rest_request_routed,
 };
@@ -16,6 +18,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+
+pub use admin_ui::FAVICON_SVG;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerSection {
@@ -108,10 +112,74 @@ pub struct ResolvedDatabaseConfig {
     pub enable_rest: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_query_rows() -> usize {
+    500
+}
+
+fn default_query_timeout_ms() -> u64 {
+    5_000
+}
+
+/// Configuration for the `:6433` Admin API, quarantined embedded UI leaf, and safe SQL Runner.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AdminSection {
+    #[serde(default = "default_true")]
+    pub enable_ui: bool,
+    #[serde(default = "default_true")]
+    pub enable_sql_runner: bool,
+    #[serde(default)]
+    pub allow_write_queries: bool,
+    #[serde(default = "default_max_query_rows")]
+    pub max_query_rows: usize,
+    #[serde(default = "default_query_timeout_ms")]
+    pub query_timeout_ms: u64,
+    #[serde(default)]
+    pub admin_token: String,
+}
+
+impl Default for AdminSection {
+    fn default() -> Self {
+        Self {
+            enable_ui: true,
+            enable_sql_runner: true,
+            allow_write_queries: false,
+            max_query_rows: 500,
+            query_timeout_ms: 5_000,
+            admin_token: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for AdminSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminSection")
+            .field("enable_ui", &self.enable_ui)
+            .field("enable_sql_runner", &self.enable_sql_runner)
+            .field("allow_write_queries", &self.allow_write_queries)
+            .field("max_query_rows", &self.max_query_rows)
+            .field("query_timeout_ms", &self.query_timeout_ms)
+            .field(
+                "admin_token",
+                &if self.admin_token.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpectraPgConfig {
     #[serde(default)]
     pub server: ServerSection,
+    #[serde(default)]
+    pub admin: AdminSection,
     #[serde(default)]
     pub upstream: UpstreamSection,
     #[serde(default)]
@@ -175,6 +243,20 @@ impl SpectraPgConfig {
         }
         if let Some(rest) = env_get("SPECTRA_PG__SERVER__REST_ADDR") {
             cfg.server.rest_addr = rest.to_string();
+        }
+        if let Some(tok) = env_get("SPECTRA_PG_ADMIN_TOKEN")
+            .or_else(|| env_get("SPECTRA_PG__ADMIN__ADMIN_TOKEN"))
+        {
+            cfg.admin.admin_token = tok.to_string();
+        }
+        if let Some(v) = env_get("SPECTRA_PG__ADMIN__ENABLE_UI") {
+            cfg.admin.enable_ui = v.eq_ignore_ascii_case("true") || v == "1";
+        }
+        if let Some(v) = env_get("SPECTRA_PG__ADMIN__ENABLE_SQL_RUNNER") {
+            cfg.admin.enable_sql_runner = v.eq_ignore_ascii_case("true") || v == "1";
+        }
+        if let Some(v) = env_get("SPECTRA_PG__ADMIN__ALLOW_WRITE_QUERIES") {
+            cfg.admin.allow_write_queries = v.eq_ignore_ascii_case("true") || v == "1";
         }
 
         // Multi-database 12-factor env var: `SPECTRA_PG__DATABASES=db_a=postgresql://...,db_b=postgresql://...`
@@ -474,6 +556,174 @@ fn default_service_name() -> String {
     "SpectraGQL".to_string()
 }
 
+#[derive(Deserialize)]
+struct AdminSqlRequest {
+    sql: String,
+    #[serde(default)]
+    read_only: Option<bool>,
+    #[serde(default)]
+    max_rows: Option<usize>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    database: Option<String>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_admin_token(req: &Request<hyper::body::Incoming>, expected: &str) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    let provided = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .or_else(|| req.headers().get("x-admin-token").and_then(|v| v.to_str().ok()))
+        .or_else(|| {
+            req.headers()
+                .get("x-spectra-admin-token")
+                .and_then(|v| v.to_str().ok())
+        });
+    match provided {
+        Some(tok) => constant_time_eq(tok.as_bytes(), expected.as_bytes()),
+        None => false,
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let h1 = (bytes[i + 1] as char).to_digit(16);
+                let h2 = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(a), Some(b)) = (h1, h2) {
+                    out.push(((a << 4) | b) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_bool_param(val: &str) -> Option<bool> {
+    if val.eq_ignore_ascii_case("true") || val == "1" {
+        Some(true)
+    } else if val.eq_ignore_ascii_case("false") || val == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_query_filter(query: Option<&str>) -> QueryFilter {
+    let mut f = QueryFilter::default();
+    let Some(q) = query else {
+        return f;
+    };
+    for pair in q.split('&') {
+        let Some((raw_k, raw_v)) = pair.split_once('=') else {
+            continue;
+        };
+        if raw_v.is_empty() {
+            continue;
+        }
+        let v = percent_decode(raw_v);
+        match raw_k {
+            "q" => f.q = Some(v),
+            "app" => f.app = Some(v),
+            "verb" => f.verb = Some(v),
+            "min_ms" => {
+                if let Ok(ms) = v.parse::<f64>() {
+                    if ms >= 0.0 {
+                        f.min_duration_us = Some((ms * 1000.0) as u64);
+                    }
+                }
+            }
+            "min_us" => {
+                if let Ok(us) = v.parse::<u64>() {
+                    f.min_duration_us = Some(us);
+                }
+            }
+            "errors_only" => {
+                if let Some(b) = parse_bool_param(&v) {
+                    f.errors_only = b;
+                }
+            }
+            "slow_only" => {
+                if let Some(b) = parse_bool_param(&v) {
+                    f.slow_only = b;
+                }
+            }
+            "cache" => {
+                if v.eq_ignore_ascii_case("hit") || v == "true" || v == "1" {
+                    f.cache_hit = Some(true);
+                } else if v.eq_ignore_ascii_case("miss") || v == "false" || v == "0" {
+                    f.cache_hit = Some(false);
+                }
+            }
+            "tx_id" => {
+                if let Ok(id) = v.parse::<u64>() {
+                    f.tx_id = Some(id);
+                }
+            }
+            "statement_hash" | "hash" => f.statement_hash = Some(v),
+            "client_id" => {
+                if let Ok(id) = v.parse::<u64>() {
+                    f.client_id = Some(id);
+                }
+            }
+            "exclude_admin" => {
+                if let Some(b) = parse_bool_param(&v) {
+                    f.exclude_admin = b;
+                }
+            }
+            "before_id" => {
+                if let Ok(id) = v.parse::<u64>() {
+                    f.before_id = Some(id);
+                }
+            }
+            "after_id" => {
+                if let Ok(id) = v.parse::<u64>() {
+                    f.after_id = Some(id);
+                }
+            }
+            "limit" => {
+                if let Ok(n) = v.parse::<usize>() {
+                    f.limit = n.clamp(1, 1000);
+                }
+            }
+            _ => {}
+        }
+    }
+    f
+}
+
 /// Handles HTTP requests on the `:6433` Built-In Admin UI, Telemetry API, and Prometheus `/metrics` endpoint.
 pub async fn handle_admin_request(
     req: Request<hyper::body::Incoming>,
@@ -481,22 +731,32 @@ pub async fn handle_admin_request(
     observe: ObservabilityEngine,
     catalog: CatalogCache,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    handle_admin_request_with_config(req, pool, observe, catalog, Arc::new(AdminSection::default()))
+        .await
+}
+
+/// Handles HTTP requests on the `:6433` Admin endpoint with explicit `AdminSection` configuration.
+pub async fn handle_admin_request_with_config(
+    req: Request<hyper::body::Incoming>,
+    pool: Arc<TransactionPool>,
+    observe: ObservabilityEngine,
+    catalog: CatalogCache,
+    admin_cfg: Arc<AdminSection>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let raw_query = req.uri().query().map(|s| s.to_string());
+
+    if method == Method::OPTIONS {
+        return Ok(cors_preflight_resp());
+    }
 
     match (method, path.as_str()) {
-        (Method::GET, "/") | (Method::GET, "/ui") => Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/html; charset=utf-8")
-            .body(Full::new(Bytes::from_static(ADMIN_DASHBOARD_HTML.as_bytes())))
-            .unwrap()),
+        (Method::GET, "/") | (Method::GET, "/ui") => Ok(admin_ui::handle_dashboard(admin_cfg.enable_ui)),
 
-        (Method::GET, "/favicon.svg") | (Method::GET, "/favicon.ico") => Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "image/svg+xml")
-            .header("cache-control", "public, max-age=86400")
-            .body(Full::new(Bytes::from_static(FAVICON_SVG.as_bytes())))
-            .unwrap()),
+        (Method::GET, "/favicon.svg") | (Method::GET, "/favicon.ico") => {
+            Ok(admin_ui::handle_favicon())
+        }
 
         (Method::GET, "/healthz") => {
             let snap = pool.metrics_snapshot();
@@ -507,6 +767,23 @@ pub async fn handle_admin_request(
                 "paused": snap.paused,
                 "active_backends": snap.active_backends,
                 "idle_backends": snap.idle_backends
+            }))
+            .unwrap_or_default();
+            Ok(json_resp(StatusCode::OK, body))
+        }
+
+        (Method::GET, "/api/v1/status") => {
+            let snap = pool.metrics_snapshot();
+            let body = serde_json::to_vec(&json!({
+                "service": "spectrapg",
+                "version": env!("CARGO_PKG_VERSION"),
+                "enable_ui": admin_cfg.enable_ui,
+                "enable_sql_runner": admin_cfg.enable_sql_runner,
+                "allow_write_queries": admin_cfg.allow_write_queries,
+                "auth_required": !admin_cfg.admin_token.is_empty(),
+                "max_query_rows": admin_cfg.max_query_rows,
+                "query_timeout_ms": admin_cfg.query_timeout_ms,
+                "databases": [snap.database],
             }))
             .unwrap_or_default();
             Ok(json_resp(StatusCode::OK, body))
@@ -532,6 +809,83 @@ pub async fn handle_admin_request(
             let diag = observe.diagnostics_summary(100);
             let body = serde_json::to_vec(&diag).unwrap_or_default();
             Ok(json_resp(StatusCode::OK, body))
+        }
+
+        (Method::GET, "/api/v1/queries") => {
+            let filter = parse_query_filter(raw_query.as_deref());
+            let page = observe.query_stream(&filter);
+            let body = serde_json::to_vec(&page).unwrap_or_default();
+            Ok(json_resp(StatusCode::OK, body))
+        }
+
+        (Method::POST, "/api/v1/query") => {
+            if !admin_cfg.enable_sql_runner {
+                return Ok(json_resp(
+                    StatusCode::FORBIDDEN,
+                    serde_json::to_vec(&json!({
+                        "error": "Admin SQL Runner is disabled (admin.enable_sql_runner = false)"
+                    }))
+                    .unwrap_or_default(),
+                ));
+            }
+            if !verify_admin_token(&req, &admin_cfg.admin_token) {
+                return Ok(json_resp(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::to_vec(&json!({
+                        "error": "Valid SPECTRA_PG_ADMIN_TOKEN is required to execute SQL queries"
+                    }))
+                    .unwrap_or_default(),
+                ));
+            }
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return Ok(json_resp(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                    ));
+                }
+            };
+            let payload: AdminSqlRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(json_resp(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                    ));
+                }
+            };
+            let requested_read_only = payload.read_only.unwrap_or(true);
+            if !requested_read_only && !admin_cfg.allow_write_queries {
+                return Ok(json_resp(
+                    StatusCode::FORBIDDEN,
+                    serde_json::to_vec(&json!({
+                        "error": "Write queries are disabled (admin.allow_write_queries = false). Run in read-only mode or enable write queries explicitly."
+                    }))
+                    .unwrap_or_default(),
+                ));
+            }
+            let opts = AdminQueryOptions {
+                read_only: requested_read_only,
+                max_rows: payload
+                    .max_rows
+                    .unwrap_or(admin_cfg.max_query_rows)
+                    .min(5_000),
+                timeout_ms: payload
+                    .timeout_ms
+                    .unwrap_or(admin_cfg.query_timeout_ms)
+                    .min(30_000),
+            };
+            match pool.execute_admin_sql(&payload.sql, opts).await {
+                Ok(res) => {
+                    let body = serde_json::to_vec(&res).unwrap_or_default();
+                    Ok(json_resp(StatusCode::OK, body))
+                }
+                Err(e) => Ok(json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                )),
+            }
         }
 
         (Method::GET, "/api/v1/alerts/n-plus-one") => {
@@ -612,7 +966,26 @@ fn json_resp(status: StatusCode, body: Vec<u8>) -> Response<Full<Bytes>> {
         .status(status)
         .header("content-type", "application/json")
         .header("access-control-allow-origin", "*")
+        .header("access-control-allow-methods", "GET, POST, OPTIONS")
+        .header(
+            "access-control-allow-headers",
+            "content-type, authorization, x-admin-token, x-spectra-admin-token",
+        )
         .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
+fn cors_preflight_resp() -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header("access-control-allow-origin", "*")
+        .header("access-control-allow-methods", "GET, POST, OPTIONS")
+        .header(
+            "access-control-allow-headers",
+            "content-type, authorization, x-admin-token, x-spectra-admin-token",
+        )
+        .header("access-control-max-age", "86400")
+        .body(Full::new(Bytes::new()))
         .unwrap()
 }
 
@@ -621,7 +994,7 @@ fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
     for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == key && !v.is_empty() {
-                return Some(v.to_string());
+                return Some(percent_decode(v));
             }
         }
     }
@@ -630,32 +1003,48 @@ fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
 
 /// Strict multi-database HTTP handler on `:6433` Admin UI, Telemetry API, and Prometheus `/metrics`.
 ///
-/// Query-data endpoints (`/api/v1/diagnostics`, `/api/v1/alerts/*`, `/api/v1/errors`,
-/// `/api/v1/explain-candidates`, `/api/v1/catalog`) strictly require `?db=<name>` with no
-/// default/fallback database, guaranteeing zero cross-database telemetry or schema exposure.
+/// Query-data endpoints (`/api/v1/diagnostics`, `/api/v1/queries`, `/api/v1/query`, `/api/v1/alerts/*`,
+/// `/api/v1/errors`, `/api/v1/explain-candidates`, `/api/v1/catalog`) strictly require `?db=<name>`
+/// with no default/fallback database, guaranteeing zero cross-database telemetry or schema exposure.
 pub async fn handle_admin_request_routed(
     req: Request<hyper::body::Incoming>,
     router: Arc<PoolRouter>,
     observe_registry: ObserveRegistry,
     catalog_registry: CatalogRegistry,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    handle_admin_request_routed_with_config(
+        req,
+        router,
+        observe_registry,
+        catalog_registry,
+        Arc::new(AdminSection::default()),
+    )
+    .await
+}
+
+/// Strict multi-database HTTP handler on `:6433` with explicit `AdminSection` configuration.
+pub async fn handle_admin_request_routed_with_config(
+    req: Request<hyper::body::Incoming>,
+    router: Arc<PoolRouter>,
+    observe_registry: ObserveRegistry,
+    catalog_registry: CatalogRegistry,
+    admin_cfg: Arc<AdminSection>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    let query_db = extract_query_param(req.uri().query(), "db");
+    let raw_query = req.uri().query().map(|s| s.to_string());
+    let query_db = extract_query_param(raw_query.as_deref(), "db");
+
+    if method == Method::OPTIONS {
+        return Ok(cors_preflight_resp());
+    }
 
     match (method, path.as_str()) {
-        (Method::GET, "/") | (Method::GET, "/ui") => Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/html; charset=utf-8")
-            .body(Full::new(Bytes::from_static(ADMIN_DASHBOARD_HTML.as_bytes())))
-            .unwrap()),
+        (Method::GET, "/") | (Method::GET, "/ui") => Ok(admin_ui::handle_dashboard(admin_cfg.enable_ui)),
 
-        (Method::GET, "/favicon.svg") | (Method::GET, "/favicon.ico") => Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "image/svg+xml")
-            .header("cache-control", "public, max-age=86400")
-            .body(Full::new(Bytes::from_static(FAVICON_SVG.as_bytes())))
-            .unwrap()),
+        (Method::GET, "/favicon.svg") | (Method::GET, "/favicon.ico") => {
+            Ok(admin_ui::handle_favicon())
+        }
 
         (Method::GET, "/healthz") => {
             let snap = router.metrics_snapshot();
@@ -679,6 +1068,23 @@ pub async fn handle_admin_request_routed(
                 "paused": snap.paused,
                 "active_backends": snap.active_backends,
                 "idle_backends": snap.idle_backends,
+                "databases": dbs,
+            }))
+            .unwrap_or_default();
+            Ok(json_resp(StatusCode::OK, body))
+        }
+
+        (Method::GET, "/api/v1/status") => {
+            let dbs = router.database_names();
+            let body = serde_json::to_vec(&json!({
+                "service": "spectrapg",
+                "version": env!("CARGO_PKG_VERSION"),
+                "enable_ui": admin_cfg.enable_ui,
+                "enable_sql_runner": admin_cfg.enable_sql_runner,
+                "allow_write_queries": admin_cfg.allow_write_queries,
+                "auth_required": !admin_cfg.admin_token.is_empty(),
+                "max_query_rows": admin_cfg.max_query_rows,
+                "query_timeout_ms": admin_cfg.query_timeout_ms,
                 "databases": dbs,
             }))
             .unwrap_or_default();
@@ -712,7 +1118,8 @@ pub async fn handle_admin_request_routed(
             Ok(json_resp(StatusCode::OK, body))
         }
 
-        (Method::GET, "/api/v1/diagnostics")
+        (Method::GET, "/api/v1/queries")
+        | (Method::GET, "/api/v1/diagnostics")
         | (Method::GET, "/api/v1/alerts/n-plus-one")
         | (Method::GET, "/api/v1/alerts/idle-in-tx")
         | (Method::GET, "/api/v1/alerts/bloat")
@@ -737,6 +1144,10 @@ pub async fn handle_admin_request_routed(
                 ));
             };
             let body = match path.as_str() {
+                "/api/v1/queries" => {
+                    let filter = parse_query_filter(raw_query.as_deref());
+                    serde_json::to_vec(&observe.query_stream(&filter))
+                }
                 "/api/v1/diagnostics" => serde_json::to_vec(&observe.diagnostics_summary(100)),
                 "/api/v1/alerts/n-plus-one" => {
                     serde_json::to_vec(&observe.diagnostics_summary(0).n_plus_one_alerts)
@@ -757,6 +1168,95 @@ pub async fn handle_admin_request_routed(
             }
             .unwrap_or_default();
             Ok(json_resp(StatusCode::OK, body))
+        }
+
+        (Method::POST, "/api/v1/query") => {
+            if !admin_cfg.enable_sql_runner {
+                return Ok(json_resp(
+                    StatusCode::FORBIDDEN,
+                    serde_json::to_vec(&json!({
+                        "error": "Admin SQL Runner is disabled (admin.enable_sql_runner = false)"
+                    }))
+                    .unwrap_or_default(),
+                ));
+            }
+            if !verify_admin_token(&req, &admin_cfg.admin_token) {
+                return Ok(json_resp(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::to_vec(&json!({
+                        "error": "Valid SPECTRA_PG_ADMIN_TOKEN is required to execute SQL queries"
+                    }))
+                    .unwrap_or_default(),
+                ));
+            }
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return Ok(json_resp(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                    ));
+                }
+            };
+            let payload: AdminSqlRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(json_resp(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                    ));
+                }
+            };
+            let target_db = payload.database.filter(|d| !d.is_empty()).or(query_db);
+            let Some(db_name) = target_db else {
+                return Ok(json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({
+                        "error": "Explicit 'database' field or ?db=<name> query parameter is required"
+                    }))
+                    .unwrap_or_default(),
+                ));
+            };
+            let Some(pool) = router.get_pool(&db_name) else {
+                return Ok(json_resp(
+                    StatusCode::NOT_FOUND,
+                    serde_json::to_vec(&json!({
+                        "error": format!("Database '{}' is not configured", db_name)
+                    }))
+                    .unwrap_or_default(),
+                ));
+            };
+            let requested_read_only = payload.read_only.unwrap_or(true);
+            if !requested_read_only && !admin_cfg.allow_write_queries {
+                return Ok(json_resp(
+                    StatusCode::FORBIDDEN,
+                    serde_json::to_vec(&json!({
+                        "error": "Write queries are disabled (admin.allow_write_queries = false). Run in read-only mode or enable write queries explicitly."
+                    }))
+                    .unwrap_or_default(),
+                ));
+            }
+            let opts = AdminQueryOptions {
+                read_only: requested_read_only,
+                max_rows: payload
+                    .max_rows
+                    .unwrap_or(admin_cfg.max_query_rows)
+                    .min(5_000),
+                timeout_ms: payload
+                    .timeout_ms
+                    .unwrap_or(admin_cfg.query_timeout_ms)
+                    .min(30_000),
+            };
+            match pool.execute_admin_sql(&payload.sql, opts).await {
+                Ok(res) => {
+                    let body = serde_json::to_vec(&res).unwrap_or_default();
+                    Ok(json_resp(StatusCode::OK, body))
+                }
+                Err(e) => Ok(json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                )),
+            }
         }
 
         (Method::GET, "/api/v1/catalog") => {
@@ -852,10 +1352,36 @@ pub async fn serve_all_routed(
     catalog_registry: CatalogRegistry,
     rest_targets: Arc<BTreeMap<String, RestDatabaseTarget>>,
 ) -> Result<()> {
+    serve_all_routed_with_admin(
+        wire_listener,
+        admin_listener,
+        rest_listener,
+        router,
+        observe_registry,
+        catalog_registry,
+        rest_targets,
+        Arc::new(AdminSection::default()),
+    )
+    .await
+}
+
+/// Same as `serve_all_routed`, with explicit `AdminSection` configuration.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_all_routed_with_admin(
+    wire_listener: TcpListener,
+    admin_listener: TcpListener,
+    rest_listener: Option<TcpListener>,
+    router: Arc<PoolRouter>,
+    observe_registry: ObserveRegistry,
+    catalog_registry: CatalogRegistry,
+    rest_targets: Arc<BTreeMap<String, RestDatabaseTarget>>,
+    admin_cfg: Arc<AdminSection>,
+) -> Result<()> {
     // 1. Spawn Admin HTTP Server (:6433)
     let admin_router = router.clone();
     let admin_obs = observe_registry.clone();
     let admin_cat = catalog_registry.clone();
+    let admin_settings = admin_cfg.clone();
     tokio::spawn(async move {
         loop {
             if let Ok((stream, _)) = admin_listener.accept().await {
@@ -863,9 +1389,16 @@ pub async fn serve_all_routed(
                 let r = admin_router.clone();
                 let o = admin_obs.clone();
                 let c = admin_cat.clone();
+                let a = admin_settings.clone();
                 tokio::spawn(async move {
                     let service = hyper::service::service_fn(move |req| {
-                        handle_admin_request_routed(req, r.clone(), o.clone(), c.clone())
+                        handle_admin_request_routed_with_config(
+                            req,
+                            r.clone(),
+                            o.clone(),
+                            c.clone(),
+                            a.clone(),
+                        )
                     });
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(io, service)
@@ -980,133 +1513,6 @@ pub async fn serve_all(
     }
 }
 
-pub const FAVICON_SVG: &str = include_str!("../../../assets/favicon.svg");
-
-const ADMIN_DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <title>SpectraPG — Standalone Wire Pooler & Observability Console</title>
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <link rel="alternate icon" href="/favicon.ico" />
-  <style>
-    :root { --bg: #0b0f19; --card: #131b2e; --border: #23304d; --text: #e2e8f0; --muted: #94a3b8; --accent: #2E7DFF; --cyan: #00F0FF; --warn: #f59e0b; --err: #ef4444; --ok: #10b981; }
-    body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; }
-    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 24px; flex-wrap: wrap; }
-    .logo-area { display: flex; align-items: center; gap: 12px; }
-    .subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 24px; }
-    .stat { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-    .stat-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
-    .stat-val { font-size: 26px; font-weight: 700; margin-top: 6px; color: var(--accent); }
-    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; margin-bottom: 20px; }
-    .panel h2 { margin: 0 0 12px 0; font-size: 16px; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); font-family: ui-monospace, monospace; }
-    th { color: var(--muted); font-family: system-ui, sans-serif; }
-    .badge { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
-    .badge-warn { background: rgba(245,158,11,0.18); color: var(--warn); }
-    .badge-ok { background: rgba(16,185,129,0.18); color: var(--ok); }
-  </style>
-</head>
-<body>
-  <header>
-    <div>
-      <div class="logo-area">
-        <div style="width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; background: radial-gradient(circle, rgba(46, 125, 255, 0.20) 0%, rgba(15, 23, 42, 0.95) 75%); border: 1px solid rgba(46, 125, 255, 0.45); border-radius: 10px; box-shadow: 0 0 12px rgba(46, 125, 255, 0.25), inset 0 0 8px rgba(46, 125, 255, 0.15); flex-shrink: 0; padding: 2px;">
-          <svg viewBox="0 0 1024 1024" width="34" height="34" style="filter: drop-shadow(0 0 6px rgba(46, 125, 255, 0.5));">
-            <g transform="translate(0, 62)">
-              <g fill="#FFFFFF">
-                <polygon points="505,175 280,295 280,335 505,455" />
-                <polygon points="519,175 744,295 744,335 519,455" />
-              </g>
-              <g fill="#00F0FF">
-                <polygon points="280,365 505,485 505,585 280,465" />
-                <polygon points="744,365 519,485 519,585 744,465" />
-              </g>
-              <g fill="#2E7DFF">
-                <polygon points="280,495 505,615 505,725 280,605" />
-                <polygon points="744,495 519,615 519,725 744,605" />
-              </g>
-            </g>
-          </svg>
-        </div>
-        <div style="display: flex; align-items: center; font-size: 1.25rem; font-weight: 800; letter-spacing: 0.05em; font-family: system-ui, -apple-system, sans-serif;">
-          <span style="color: #ffffff;">SPECTRA</span><span style="color: #2E7DFF; margin-left: 2px;">PG</span>
-        </div>
-        <span class="badge badge-ok">Standalone Wire Pooler + Tap</span>
-      </div>
-      <div class="subtitle">100% PgBouncer-Compatible Transaction Pooler, Global Prepared Statement Cache (SPECTRA_P_*), N+1 Detector &amp; PostgREST Engine</div>
-    </div>
-  </header>
-  <div class="grid" id="stats"></div>
-  <div class="panel">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap;">
-      <h2 style="margin:0;">Isolated Database Pools</h2>
-      <label style="font-size:13px;color:var(--muted);">
-        Inspect Database:
-        <select id="db-select" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 10px;margin-left:6px;font-family:ui-monospace,monospace;"></select>
-      </label>
-    </div>
-    <table id="pools-table"><thead><tr><th>Database</th><th>Mode</th><th>Active / Idle / Max Backends</th><th>Active / Waiting Clients</th><th>Queries</th><th>Cache Hits</th><th>Status</th></tr></thead><tbody></tbody></table>
-  </div>
-  <div class="panel">
-    <h2>Active N+1 Query Burst Alerts <span id="n1-db-label" style="color:var(--muted);font-weight:400;font-size:13px;"></span></h2>
-    <table id="n1-table"><thead><tr><th>App</th><th>Statement Hash</th><th>Executions</th><th>Total Time</th><th>SQL & Recommendation</th></tr></thead><tbody></tbody></table>
-  </div>
-  <div class="panel">
-    <h2>Live PGv3 Wire Query Waterfall <span id="q-db-label" style="color:var(--muted);font-weight:400;font-size:13px;"></span></h2>
-    <table id="q-table"><thead><tr><th>ID</th><th>DB</th><th>App</th><th>Hash</th><th>Cache</th><th>Duration</th><th>Rows</th><th>Correlation</th><th>SQL</th></tr></thead><tbody></tbody></table>
-  </div>
-  <script>
-    function esc(s) {
-      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    }
-    let selectedDb = null;
-    document.getElementById('db-select').addEventListener('change', (e) => {
-      selectedDb = e.target.value;
-      refresh();
-    });
-    async function refresh() {
-      const pools = await fetch('/api/v1/pools').then(r => r.json());
-      const poolList = Array.isArray(pools.pools) ? pools.pools : [pools];
-      const sel = document.getElementById('db-select');
-      const dbNames = poolList.map(p => p.database).filter(Boolean);
-      if (!selectedDb || !dbNames.includes(selectedDb)) {
-        selectedDb = dbNames[0] || '';
-      }
-      if (sel.options.length !== dbNames.length || Array.from(sel.options).some((o, i) => o.value !== dbNames[i])) {
-        sel.innerHTML = dbNames.map(n => `<option value="${esc(n)}" ${n === selectedDb ? 'selected' : ''}>${esc(n)}</option>`).join('');
-      }
-      document.querySelector('#pools-table tbody').innerHTML = poolList.map(p => `
-        <tr><td>${esc(p.database)}</td><td>${esc(p.pool_mode)}</td><td>${Number(p.active_backends) || 0} / ${Number(p.idle_backends) || 0} / ${Number(p.max_pool_size) || 0}</td><td>${Number(p.active_clients) || 0} / ${Number(p.waiting_clients) || 0}</td><td>${Number(p.total_queries) || 0}</td><td>${Number(p.total_statement_cache_hits) || 0}</td><td>${p.paused ? '<span class="badge badge-warn">PAUSED</span>' : '<span class="badge badge-ok">ACTIVE</span>'}</td></tr>
-      `).join('');
-
-      const diagUrl = selectedDb ? `/api/v1/diagnostics?db=${encodeURIComponent(selectedDb)}` : '/api/v1/diagnostics';
-      const diag = await fetch(diagUrl).then(r => r.json());
-      document.getElementById('n1-db-label').textContent = selectedDb ? `[${selectedDb}]` : '';
-      document.getElementById('q-db-label').textContent = selectedDb ? `[${selectedDb}]` : '';
-      const safeDb = esc(selectedDb || '-');
-      document.getElementById('stats').innerHTML = `
-        <div class="stat"><div class="stat-label">Active / Idle Backends</div><div class="stat-val">${Number(pools.active_backends) || 0} / ${Number(pools.idle_backends) || 0}</div></div>
-        <div class="stat"><div class="stat-label">DB Queries (${safeDb})</div><div class="stat-val">${Number(diag.total_queries) || 0}</div></div>
-        <div class="stat"><div class="stat-label">Stmt Cache Hits (${safeDb})</div><div class="stat-val">${Number(diag.statement_cache_hits) || 0}</div></div>
-        <div class="stat"><div class="stat-label">N+1 Burst Alerts (${safeDb})</div><div class="stat-val" style="color:#f59e0b">${(diag.n_plus_one_alerts || []).length}</div></div>
-      `;
-      document.querySelector('#n1-table tbody').innerHTML = (diag.n_plus_one_alerts || []).map(a => `
-        <tr><td>${esc(a.application_name)}</td><td>${esc(a.statement_hash)}</td><td><span class="badge badge-warn">${Number(a.execution_count) || 0}x</span></td><td>${Number(a.total_duration_us) || 0}µs</td><td><div>${esc(a.sql_template)}</div><div style="color:#38bdf8;margin-top:4px">${esc(a.recommendation)}</div></td></tr>
-      `).join('') || '<tr><td colspan="5" style="color:#94a3b8">No N+1 query bursts detected.</td></tr>';
-      document.querySelector('#q-table tbody').innerHTML = (diag.recent_queries || []).slice(0, 25).map(q => `
-        <tr><td>#${Number(q.id) || 0}</td><td>${esc(q.database)}</td><td>${esc(q.application_name)}</td><td>${esc(q.statement_hash)}</td><td>${q.cache_hit ? '<span class="badge badge-ok">HIT</span>' : 'MISS'}</td><td>${Number(q.duration_us) || 0}µs</td><td>${Number(q.rows_returned) || 0}</td><td>${q.correlation ? esc(q.correlation.operation_name) : '-'}</td><td>${esc(q.reconstructed_sql || q.sql)}</td></tr>
-      `).join('');
-    }
-    refresh();
-    setInterval(refresh, 1500);
-  </script>
-</body>
-</html>
-"##;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,5 +1617,50 @@ url = "postgresql://postgres:postgres@127.0.0.1:5432/spectrapg"
         let rcfg_dbg = format!("{:?}", rcfg);
         assert!(!rcfg_dbg.contains("top_secret_jwt_key"));
         assert!(rcfg_dbg.contains("[REDACTED]"));
+
+        let acfg = AdminSection {
+            admin_token: "super_secret_admin_tok".to_string(),
+            ..Default::default()
+        };
+        let acfg_dbg = format!("{:?}", acfg);
+        assert!(!acfg_dbg.contains("super_secret_admin_tok"));
+        assert!(acfg_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_admin_config_env_and_ui_quarantine() {
+        let env = vec![
+            (
+                "SPECTRA_PG_ADMIN_TOKEN".to_string(),
+                "tok-123".to_string(),
+            ),
+            ("SPECTRA_PG__ADMIN__ENABLE_UI".to_string(), "false".to_string()),
+            (
+                "SPECTRA_PG__ADMIN__ALLOW_WRITE_QUERIES".to_string(),
+                "false".to_string(),
+            ),
+        ];
+        let cfg = SpectraPgConfig::load_with_env(Some("/nonexistent.toml"), &[], &env).unwrap();
+        assert_eq!(cfg.admin.admin_token, "tok-123");
+        assert!(!cfg.admin.enable_ui);
+        assert!(!cfg.admin.allow_write_queries);
+        assert!(cfg.admin.enable_sql_runner);
+
+        let ui_disabled = admin_ui::handle_dashboard(false);
+        assert_eq!(ui_disabled.status(), StatusCode::NOT_FOUND);
+        let ui_enabled = admin_ui::handle_dashboard(true);
+        assert_eq!(ui_enabled.status(), StatusCode::OK);
+
+        let filter = parse_query_filter(Some(
+            "db=shop&q=alice%40example.com&app=web+api&verb=SELECT&min_ms=12.5&errors_only=true&cache=miss&tx_id=42&limit=50",
+        ));
+        assert_eq!(filter.q.as_deref(), Some("alice@example.com"));
+        assert_eq!(filter.app.as_deref(), Some("web api"));
+        assert_eq!(filter.verb.as_deref(), Some("SELECT"));
+        assert_eq!(filter.min_duration_us, Some(12_500));
+        assert!(filter.errors_only);
+        assert_eq!(filter.cache_hit, Some(false));
+        assert_eq!(filter.tx_id, Some(42));
+        assert_eq!(filter.limit, 50);
     }
 }

@@ -414,6 +414,80 @@ pub struct TransactionPool {
     custom_connector: Option<BackendConnector>,
 }
 
+/// Column metadata returned by `TransactionPool::execute_admin_sql`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminColumnMeta {
+    pub name: String,
+    pub type_oid: u32,
+    pub type_name: String,
+}
+
+/// Execution options for `TransactionPool::execute_admin_sql`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminQueryOptions {
+    pub read_only: bool,
+    pub max_rows: usize,
+    pub timeout_ms: u64,
+}
+
+impl Default for AdminQueryOptions {
+    fn default() -> Self {
+        Self {
+            read_only: true,
+            max_rows: 500,
+            timeout_ms: 5_000,
+        }
+    }
+}
+
+/// Structured result set returned by `TransactionPool::execute_admin_sql`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminQueryResult {
+    pub columns: Vec<AdminColumnMeta>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub row_count: usize,
+    pub total_rows_seen: usize,
+    pub truncated: bool,
+    pub command_tag: Option<String>,
+    pub duration_us: u64,
+    pub read_only: bool,
+    pub error: Option<PgWireError>,
+}
+
+fn pg_type_name(oid: u32) -> &'static str {
+    match oid {
+        16 => "bool",
+        17 => "bytea",
+        18 => "char",
+        19 => "name",
+        20 => "int8",
+        21 => "int2",
+        23 => "int4",
+        25 => "text",
+        26 => "oid",
+        114 => "json",
+        700 => "float4",
+        701 => "float8",
+        1000 => "bool[]",
+        1007 => "int4[]",
+        1009 => "text[]",
+        1016 => "int8[]",
+        1042 => "bpchar",
+        1043 => "varchar",
+        1082 => "date",
+        1083 => "time",
+        1114 => "timestamp",
+        1184 => "timestamptz",
+        1186 => "interval",
+        1700 => "numeric",
+        2950 => "uuid",
+        2951 => "uuid[]",
+        3802 => "jsonb",
+        3807 => "jsonb[]",
+        _ => "unknown",
+    }
+}
+
 impl TransactionPool {
     pub fn new(config: PoolConfig, observe: ObservabilityEngine) -> Self {
         let mut default_params = HashMap::new();
@@ -671,6 +745,148 @@ impl TransactionPool {
             return Err(anyhow!("PostgreSQL error [{}]: {}", err.code, err.message));
         }
         Ok(rows_out)
+    }
+
+    /// Executes an administrative SQL query directly against the transaction pool with column metadata,
+    /// strict `READ ONLY` transaction enforcement by default, statement timeout, and row capping.
+    ///
+    /// Guarantees that any aborted/open backend transaction is rolled back (or the backend dropped)
+    /// before returning the connection to the idle pool.
+    pub async fn execute_admin_sql(
+        &self,
+        sql: &str,
+        opts: AdminQueryOptions,
+    ) -> Result<AdminQueryResult> {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("SQL query must not be empty"));
+        }
+        let max_rows = opts.max_rows.clamp(1, 5_000);
+        let timeout_ms = opts.timeout_ms.clamp(100, 30_000);
+
+        let (mut backend, permit) = self.checkout_backend().await?;
+        let start = Instant::now();
+
+        let mut batch = String::with_capacity(trimmed.len() + 128);
+        if opts.read_only {
+            batch.push_str("BEGIN TRANSACTION READ ONLY;");
+        } else {
+            batch.push_str("BEGIN;");
+        }
+        batch.push_str(&format!("SET LOCAL statement_timeout = '{}ms';", timeout_ms));
+        batch.push_str(trimmed);
+        if !trimmed.ends_with(';') {
+            batch.push(';');
+        }
+        if opts.read_only {
+            batch.push_str("ROLLBACK;");
+        } else {
+            batch.push_str("COMMIT;");
+        }
+
+        let frame_bytes = encode_simple_query_frame(&batch);
+        if let Err(e) = backend.stream.write_all(&frame_bytes).await {
+            self.active_backends.fetch_sub(1, Ordering::Relaxed);
+            drop(permit);
+            return Err(e.into());
+        }
+
+        let (frames, tx_state) = match backend.read_until_ready().await {
+            Ok(res) => res,
+            Err(e) => {
+                self.active_backends.fetch_sub(1, Ordering::Relaxed);
+                drop(permit);
+                return Err(e);
+            }
+        };
+
+        let duration_us = start.elapsed().as_micros() as u64;
+
+        // If the backend ended in an open or failed transaction (e.g., error mid-batch),
+        // roll it back cleanly before returning it to the idle pool; if rollback fails, drop it.
+        let mut backend_clean = tx_state == TxState::Idle;
+        if !backend_clean {
+            let rb = encode_simple_query_frame("ROLLBACK;");
+            if backend.stream.write_all(&rb).await.is_ok() {
+                if let Ok((_, after_rb)) = backend.read_until_ready().await {
+                    backend_clean = after_rb == TxState::Idle;
+                }
+            }
+        }
+
+        if backend_clean {
+            self.checkin_backend(backend, permit).await;
+        } else {
+            self.active_backends.fetch_sub(1, Ordering::Relaxed);
+            drop(permit);
+        }
+
+        let mut columns: Vec<AdminColumnMeta> = Vec::new();
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        let mut total_rows_seen = 0usize;
+        let mut truncated = false;
+        let mut command_tag: Option<String> = None;
+        let mut maybe_err: Option<PgWireError> = None;
+
+        for f in &frames {
+            match BackendMessage::parse(f)? {
+                BackendMessage::RowDescription { fields } => {
+                    columns = fields
+                        .into_iter()
+                        .map(|fd| AdminColumnMeta {
+                            name: fd.name,
+                            type_oid: fd.type_oid,
+                            type_name: pg_type_name(fd.type_oid).to_string(),
+                        })
+                        .collect();
+                    // Reset rows if multiple statements returned result sets; keep last result set
+                    rows.clear();
+                    total_rows_seen = 0;
+                    truncated = false;
+                }
+                BackendMessage::DataRow { columns: row_cols } => {
+                    total_rows_seen += 1;
+                    if rows.len() < max_rows {
+                        let mut row_vals = Vec::with_capacity(row_cols.len());
+                        for col in row_cols {
+                            match col {
+                                None => row_vals.push(None),
+                                Some(b) => {
+                                    row_vals.push(Some(String::from_utf8_lossy(&b).to_string()));
+                                }
+                            }
+                        }
+                        rows.push(row_vals);
+                    } else {
+                        truncated = true;
+                    }
+                }
+                BackendMessage::CommandComplete { tag, .. } => {
+                    if !matches!(tag.as_str(), "BEGIN" | "SET" | "ROLLBACK" | "COMMIT") {
+                        command_tag = Some(tag);
+                    }
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    if maybe_err.is_none() {
+                        maybe_err = Some(err);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let row_count = rows.len();
+        Ok(AdminQueryResult {
+            columns,
+            rows,
+            row_count,
+            total_rows_seen,
+            truncated,
+            command_tag,
+            duration_us,
+            read_only: opts.read_only,
+            error: maybe_err,
+        })
     }
 
     /// Handles a single PGv3 client connection from startup handshake through transaction-pooled multiplexing.

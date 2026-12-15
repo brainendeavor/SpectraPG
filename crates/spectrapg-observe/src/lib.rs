@@ -212,6 +212,57 @@ pub struct DiagnosticsSummary {
     pub recent_queries: Vec<RecordedQuery>,
 }
 
+/// Filter criteria for `GET /api/v1/queries` off-hot-path ring buffer inspection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryFilter {
+    pub q: Option<String>,
+    pub app: Option<String>,
+    pub verb: Option<String>,
+    pub min_duration_us: Option<u64>,
+    pub errors_only: bool,
+    pub slow_only: bool,
+    pub cache_hit: Option<bool>,
+    pub tx_id: Option<u64>,
+    pub statement_hash: Option<String>,
+    pub client_id: Option<u64>,
+    pub exclude_admin: bool,
+    pub before_id: Option<u64>,
+    pub after_id: Option<u64>,
+    pub limit: usize,
+}
+
+impl Default for QueryFilter {
+    fn default() -> Self {
+        Self {
+            q: None,
+            app: None,
+            verb: None,
+            min_duration_us: None,
+            errors_only: false,
+            slow_only: false,
+            cache_hit: None,
+            tx_id: None,
+            statement_hash: None,
+            client_id: None,
+            exclude_admin: true,
+            before_id: None,
+            after_id: None,
+            limit: 200,
+        }
+    }
+}
+
+/// Paginated, filtered query stream returned by `GET /api/v1/queries`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryStreamPage {
+    pub items: Vec<RecordedQuery>,
+    pub total_buffered: usize,
+    pub matched_count: usize,
+    pub latest_id: u64,
+    pub distinct_apps: Vec<String>,
+    pub slow_query_ms: u64,
+}
+
 /// Off-hot-path observability & diagnostics engine.
 #[derive(Clone)]
 pub struct ObservabilityEngine {
@@ -674,6 +725,177 @@ impl ObservabilityEngine {
         }
     }
 
+    /// Searches and filters the full observability ring buffer off the wire hot path.
+    /// Populates `reconstructed_sql` on read for returned items so every inspected query
+    /// has ready-to-copy runnable SQL without adding work to the hot path.
+    pub fn query_stream(&self, filter: &QueryFilter) -> QueryStreamPage {
+        let st = self.state.read();
+        let total_buffered = st.queries.len();
+        let latest_id = st.queries.back().map(|q| q.id).unwrap_or(0);
+
+        let mut app_set = std::collections::BTreeSet::new();
+        for q in &st.queries {
+            if !q.application_name.is_empty()
+                && (!filter.exclude_admin || q.application_name != "spectrapg-admin-runner")
+            {
+                app_set.insert(q.application_name.clone());
+            }
+        }
+        let distinct_apps: Vec<String> = app_set.into_iter().collect();
+
+        let search_needle = filter
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let verb_filter = filter
+            .verb
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"))
+            .map(|s| s.to_ascii_uppercase());
+        let app_filter = filter
+            .app
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let hash_filter = filter
+            .statement_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let limit = filter.limit.clamp(1, 1000);
+        let mut matched_count = 0usize;
+        let mut items = Vec::with_capacity(limit.min(total_buffered));
+
+        for q in st.queries.iter().rev() {
+            if filter.exclude_admin && q.application_name == "spectrapg-admin-runner" {
+                continue;
+            }
+            if let Some(before) = filter.before_id {
+                if q.id >= before {
+                    continue;
+                }
+            }
+            if let Some(after) = filter.after_id {
+                if q.id <= after {
+                    continue;
+                }
+            }
+            if let Some(app) = app_filter {
+                if q.application_name != app {
+                    continue;
+                }
+            }
+            if let Some(hash) = hash_filter {
+                if q.statement_hash != hash {
+                    continue;
+                }
+            }
+            if let Some(tx) = filter.tx_id {
+                if q.tx_id != Some(tx) {
+                    continue;
+                }
+            }
+            if let Some(cid) = filter.client_id {
+                if q.client_id != cid {
+                    continue;
+                }
+            }
+            if let Some(min_us) = filter.min_duration_us {
+                if q.duration_us < min_us {
+                    continue;
+                }
+            }
+            if filter.errors_only && q.error.is_none() {
+                continue;
+            }
+            if filter.slow_only && !q.is_slow {
+                continue;
+            }
+            if let Some(hit) = filter.cache_hit {
+                if q.cache_hit != hit {
+                    continue;
+                }
+            }
+            if let Some(ref verb) = verb_filter {
+                let detected = detect_sql_verb(&q.sql);
+                if verb == "OTHER" {
+                    if matches!(detected, "SELECT" | "INSERT" | "UPDATE" | "DELETE") {
+                        continue;
+                    }
+                } else if detected != verb.as_str() {
+                    continue;
+                }
+            }
+            if let Some(ref needle) = search_needle {
+                let matches_sql = q.sql.to_ascii_lowercase().contains(needle);
+                let matches_recon = q
+                    .reconstructed_sql
+                    .as_deref()
+                    .map(|s| s.to_ascii_lowercase().contains(needle))
+                    .unwrap_or(false);
+                let matches_hash = q.statement_hash.to_ascii_lowercase().contains(needle);
+                let matches_app = q.application_name.to_ascii_lowercase().contains(needle);
+                let matches_err = q
+                    .error
+                    .as_ref()
+                    .map(|e| {
+                        e.message.to_ascii_lowercase().contains(needle)
+                            || e.code.to_ascii_lowercase().contains(needle)
+                    })
+                    .unwrap_or(false);
+                let matches_corr = q
+                    .correlation
+                    .as_ref()
+                    .map(|c| {
+                        c.operation_name.to_ascii_lowercase().contains(needle)
+                            || c.trace_id.to_ascii_lowercase().contains(needle)
+                    })
+                    .unwrap_or(false);
+                let matches_params = q
+                    .params
+                    .iter()
+                    .any(|p| p.to_sql_literal().to_ascii_lowercase().contains(needle));
+
+                if !(matches_sql
+                    || matches_recon
+                    || matches_hash
+                    || matches_app
+                    || matches_err
+                    || matches_corr
+                    || matches_params)
+                {
+                    continue;
+                }
+            }
+
+            matched_count += 1;
+            if items.len() < limit {
+                let mut cloned = q.clone();
+                if cloned.reconstructed_sql.is_none() {
+                    cloned.reconstructed_sql = if cloned.params.is_empty() {
+                        Some(cloned.sql.clone())
+                    } else {
+                        Some(reconstruct_sql_with_params(&cloned.sql, &cloned.params))
+                    };
+                }
+                items.push(cloned);
+            }
+        }
+
+        QueryStreamPage {
+            items,
+            total_buffered,
+            matched_count,
+            latest_id,
+            distinct_apps,
+            slow_query_ms: self.config.slow_query_ms,
+        }
+    }
+
     pub fn render_prometheus_metrics(&self, active_backends: usize, idle_backends: usize) -> String {
         let st = self.state.read();
         let total_q = self.total_queries.load(Ordering::Relaxed);
@@ -894,6 +1116,42 @@ impl ObserveRegistry {
         }
 
         out
+    }
+}
+
+fn detect_sql_verb(sql: &str) -> &'static str {
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("/*") {
+            if let Some(end) = rest.find("*/") {
+                s = rest[end + 2..].trim_start();
+                continue;
+            }
+            break;
+        }
+        if let Some(rest) = s.strip_prefix("--") {
+            if let Some(nl) = rest.find('\n') {
+                s = rest[nl + 1..].trim_start();
+                continue;
+            }
+            return "OTHER";
+        }
+        break;
+    }
+    let word = s
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    if word.eq_ignore_ascii_case("SELECT") || word.eq_ignore_ascii_case("WITH") {
+        "SELECT"
+    } else if word.eq_ignore_ascii_case("INSERT") {
+        "INSERT"
+    } else if word.eq_ignore_ascii_case("UPDATE") {
+        "UPDATE"
+    } else if word.eq_ignore_ascii_case("DELETE") {
+        "DELETE"
+    } else {
+        "OTHER"
     }
 }
 
@@ -1131,5 +1389,74 @@ mod tests {
                 .explain_sql
                 .starts_with("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT id, payload_blob")
         );
+    }
+
+    #[test]
+    fn test_query_stream_search_filters_and_reconstructs_sql() {
+        let engine = ObservabilityEngine::new(ObserveConfig {
+            slow_query_ms: 50,
+            ..Default::default()
+        });
+
+        let mut q1 = base_event(1, Some(10), "H1", "SELECT * FROM users WHERE email = $1");
+        q1.application_name = "web-api".to_string();
+        q1.param_oids = vec![OID_TEXT];
+        q1.raw_params = vec![Some(Bytes::from_static(b"alice@example.com"))];
+        q1.duration_us = 1_200;
+        engine.record_wire_event(q1);
+
+        let mut q2 = base_event(2, Some(20), "H2", "INSERT INTO orders (id) VALUES ($1)");
+        q2.application_name = "worker".to_string();
+        q2.duration_us = 80_000; // slow
+        q2.cache_hit = false;
+        q2.error = Some(PgWireError {
+            severity: "ERROR".to_string(),
+            code: "23505".to_string(),
+            message: "duplicate order".to_string(),
+            detail: None,
+            hint: None,
+        });
+        engine.record_wire_event(q2);
+
+        let mut q_admin = base_event(0, None, "H3", "SELECT 1");
+        q_admin.application_name = "spectrapg-admin-runner".to_string();
+        engine.record_wire_event(q_admin);
+
+        // Default excludes admin runner and reconstructs SQL for fast queries on read
+        let all = engine.query_stream(&QueryFilter::default());
+        assert_eq!(all.matched_count, 2);
+        assert_eq!(all.distinct_apps, vec!["web-api", "worker"]);
+        let user_q = all.items.iter().find(|q| q.statement_hash == "H1").unwrap();
+        assert_eq!(
+            user_q.reconstructed_sql.as_deref(),
+            Some("SELECT * FROM users WHERE email = 'alice@example.com'")
+        );
+
+        // Search by param value
+        let by_param = engine.query_stream(&QueryFilter {
+            q: Some("alice@example.com".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(by_param.matched_count, 1);
+        assert_eq!(by_param.items[0].statement_hash, "H1");
+
+        // Filter by verb + errors_only + slow_only
+        let errs = engine.query_stream(&QueryFilter {
+            verb: Some("INSERT".to_string()),
+            errors_only: true,
+            slow_only: true,
+            cache_hit: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(errs.matched_count, 1);
+        assert_eq!(errs.items[0].statement_hash, "H2");
+
+        // Filter by tx_id
+        let by_tx = engine.query_stream(&QueryFilter {
+            tx_id: Some(10),
+            ..Default::default()
+        });
+        assert_eq!(by_tx.matched_count, 1);
+        assert_eq!(by_tx.items[0].statement_hash, "H1");
     }
 }

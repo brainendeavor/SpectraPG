@@ -3,7 +3,7 @@ use spectrapg_catalog::{CatalogCache, CatalogRegistry};
 use spectrapg_observe::{ObservabilityEngine, ObserveRegistry};
 use spectrapg_pool::{PoolRouter, TransactionPool};
 use spectrapg_rest::RestDatabaseTarget;
-use spectrapg_server::{SpectraPgConfig, serve_all_routed};
+use spectrapg_server::{SpectraPgConfig, serve_all_routed_with_admin};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -109,7 +109,7 @@ async fn main() -> Result<()> {
         summary_entries.join(", ")
     );
 
-    serve_all_routed(
+    serve_all_routed_with_admin(
         wire_listener,
         admin_listener,
         rest_listener,
@@ -117,6 +117,7 @@ async fn main() -> Result<()> {
         observe_registry,
         catalog_registry,
         Arc::new(rest_targets),
+        Arc::new(cfg.admin.clone()),
     )
     .await
 }
