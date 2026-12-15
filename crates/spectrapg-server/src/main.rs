@@ -47,6 +47,7 @@ async fn main() -> Result<()> {
     let mut summary_entries = Vec::with_capacity(resolved_dbs.len());
 
     // Instantiate a completely isolated vertical slice per configured database
+    let is_multi_db = resolved_dbs.len() > 1;
     for db in resolved_dbs {
         let catalog = CatalogCache::default();
         catalog.spawn_schema_reload_watcher_named(
@@ -55,9 +56,13 @@ async fn main() -> Result<()> {
             db.rest_config.db_schema.clone(),
         );
 
-        let observe = ObservabilityEngine::new(cfg.observability.clone())
-            .with_catalog(catalog.clone())
-            .spawn_background_worker();
+        let observe = ObservabilityEngine::new_for_database(
+            cfg.observability.clone(),
+            &db.name,
+            is_multi_db,
+        )
+        .with_catalog(catalog.clone())
+        .spawn_background_worker();
 
         let upstream_addr = db.pool_config.upstream_addr.clone();
         let pool = TransactionPool::new(db.pool_config, observe.clone());

@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use spectrapg_catalog::{CatalogCache, CatalogRegistry};
 use spectrapg_observe::{
-    ObservabilityEngine, ObserveConfig, ObserveRegistry, PoolPrometheusStat, QueryFilter,
+    LogSinkFilter, LogSinkMode, ObservabilityEngine, ObserveConfig, ObserveRegistry,
+    ParamCaptureMode, PoolPrometheusStat, QueryCaptureMode, QueryFilter,
 };
 use spectrapg_pool::{AdminQueryOptions, PoolConfig, PoolMode, PoolRouter, TransactionPool};
 use spectrapg_rest::{
@@ -139,6 +140,12 @@ pub struct AdminSection {
     pub query_timeout_ms: u64,
     #[serde(default)]
     pub admin_token: String,
+    /// Explicit CORS origin allowlist for `:6433` Admin API responses (empty = same-origin only).
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
+    /// When true and `admin_token` is set, Prometheus `/metrics` also requires authentication.
+    #[serde(default)]
+    pub require_auth_for_metrics: bool,
 }
 
 impl Default for AdminSection {
@@ -150,6 +157,8 @@ impl Default for AdminSection {
             max_query_rows: 500,
             query_timeout_ms: 5_000,
             admin_token: String::new(),
+            cors_allowed_origins: Vec::new(),
+            require_auth_for_metrics: false,
         }
     }
 }
@@ -162,6 +171,8 @@ impl std::fmt::Debug for AdminSection {
             .field("allow_write_queries", &self.allow_write_queries)
             .field("max_query_rows", &self.max_query_rows)
             .field("query_timeout_ms", &self.query_timeout_ms)
+            .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("require_auth_for_metrics", &self.require_auth_for_metrics)
             .field(
                 "admin_token",
                 &if self.admin_token.is_empty() {
@@ -257,6 +268,102 @@ impl SpectraPgConfig {
         }
         if let Some(v) = env_get("SPECTRA_PG__ADMIN__ALLOW_WRITE_QUERIES") {
             cfg.admin.allow_write_queries = v.eq_ignore_ascii_case("true") || v == "1";
+        }
+        if let Some(v) = env_get("SPECTRA_PG__ADMIN__CORS_ALLOWED_ORIGINS") {
+            cfg.admin.cors_allowed_origins = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(v) = env_get("SPECTRA_PG__ADMIN__REQUIRE_AUTH_FOR_METRICS") {
+            cfg.admin.require_auth_for_metrics = v.eq_ignore_ascii_case("true") || v == "1";
+        }
+
+        // 12-factor observability & query logging overrides
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__RING_BUFFER_CAPACITY") {
+            if let Ok(n) = v.parse::<usize>() {
+                cfg.observability.ring_buffer_capacity = n;
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__MAX_BUFFER_BYTES") {
+            if let Ok(n) = v.parse::<usize>() {
+                cfg.observability.max_buffer_bytes = n;
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__MAX_SQL_BYTES") {
+            if let Ok(n) = v.parse::<usize>() {
+                cfg.observability.max_sql_bytes = n;
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__MAX_PARAM_BYTES") {
+            if let Ok(n) = v.parse::<usize>() {
+                cfg.observability.max_param_bytes = n;
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__MAX_PARAMS_PER_QUERY") {
+            if let Ok(n) = v.parse::<usize>() {
+                cfg.observability.max_params_per_query = n;
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__RETENTION_SECS") {
+            if let Ok(n) = v.parse::<u64>() {
+                cfg.observability.retention_secs = n;
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__CAPTURE_MODE") {
+            if let Some(mode) = QueryCaptureMode::from_str_lossy(v) {
+                cfg.observability.capture_mode = mode;
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__SAMPLE_RATE") {
+            if let Ok(r) = v.parse::<f64>() {
+                cfg.observability.sample_rate = r.clamp(0.0, 1.0);
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__PARAM_CAPTURE_MODE") {
+            if let Some(mode) = ParamCaptureMode::from_str_lossy(v) {
+                cfg.observability.param_capture_mode = mode;
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__SLOW_QUERY_MS") {
+            if let Ok(ms) = v.parse::<u64>() {
+                cfg.observability.slow_query_ms = ms;
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__IGNORE_SQL_PREFIXES") {
+            if v.eq_ignore_ascii_case("none") {
+                cfg.observability.ignore_sql_prefixes.clear();
+            } else {
+                cfg.observability.ignore_sql_prefixes = v
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__LOG_SINK__MODE") {
+            if let Some(mode) = LogSinkMode::from_str_lossy(v) {
+                cfg.observability.log_sink.mode = mode;
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__LOG_SINK__FILTER") {
+            if let Some(filter) = LogSinkFilter::from_str_lossy(v) {
+                cfg.observability.log_sink.filter = filter;
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__LOG_SINK__FILE_PATH") {
+            cfg.observability.log_sink.file_path = v.to_string();
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__LOG_SINK__MAX_FILE_BYTES") {
+            if let Ok(n) = v.parse::<u64>() {
+                cfg.observability.log_sink.max_file_bytes = n;
+            }
+        }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__LOG_SINK__MAX_FILES") {
+            if let Ok(n) = v.parse::<usize>() {
+                cfg.observability.log_sink.max_files = n;
+            }
         }
 
         // Multi-database 12-factor env var: `SPECTRA_PG__DATABASES=db_a=postgresql://...,db_b=postgresql://...`
@@ -746,9 +853,34 @@ pub async fn handle_admin_request_with_config(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let raw_query = req.uri().query().map(|s| s.to_string());
+    let cors_origin = resolve_cors_origin(
+        req.headers().get("origin").and_then(|v| v.to_str().ok()),
+        &admin_cfg.cors_allowed_origins,
+    );
 
     if method == Method::OPTIONS {
-        return Ok(cors_preflight_resp());
+        return Ok(cors_preflight_resp(cors_origin.as_deref()));
+    }
+
+    let is_public_route = matches!(
+        (method.clone(), path.as_str()),
+        (Method::GET, "/")
+            | (Method::GET, "/ui")
+            | (Method::GET, "/favicon.svg")
+            | (Method::GET, "/favicon.ico")
+            | (Method::GET, "/healthz")
+            | (Method::GET, "/api/v1/status")
+    ) || (method == Method::GET && path == "/metrics" && !admin_cfg.require_auth_for_metrics);
+
+    if !is_public_route && !verify_admin_token(&req, &admin_cfg.admin_token) {
+        return Ok(json_resp_cors(
+            StatusCode::UNAUTHORIZED,
+            serde_json::to_vec(&json!({
+                "error": "Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints"
+            }))
+            .unwrap_or_default(),
+            cors_origin.as_deref(),
+        ));
     }
 
     match (method, path.as_str()) {
@@ -769,7 +901,7 @@ pub async fn handle_admin_request_with_config(
                 "idle_backends": snap.idle_backends
             }))
             .unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::GET, "/api/v1/status") => {
@@ -786,7 +918,7 @@ pub async fn handle_admin_request_with_config(
                 "databases": [snap.database],
             }))
             .unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::GET, "/metrics") => {
@@ -802,67 +934,68 @@ pub async fn handle_admin_request_with_config(
         (Method::GET, "/api/v1/pools") => {
             let snap = pool.metrics_snapshot();
             let body = serde_json::to_vec(&snap).unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::GET, "/api/v1/diagnostics") => {
             let diag = observe.diagnostics_summary(100);
             let body = serde_json::to_vec(&diag).unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::GET, "/api/v1/queries") => {
             let filter = parse_query_filter(raw_query.as_deref());
             let page = observe.query_stream(&filter);
             let body = serde_json::to_vec(&page).unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+        }
+
+        (Method::POST, "/api/v1/queries/clear") => {
+            let cleared = observe.clear_queries();
+            let body = serde_json::to_vec(&json!({ "cleared": cleared })).unwrap_or_default();
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::POST, "/api/v1/query") => {
             if !admin_cfg.enable_sql_runner {
-                return Ok(json_resp(
+                return Ok(json_resp_cors(
                     StatusCode::FORBIDDEN,
                     serde_json::to_vec(&json!({
                         "error": "Admin SQL Runner is disabled (admin.enable_sql_runner = false)"
                     }))
                     .unwrap_or_default(),
-                ));
-            }
-            if !verify_admin_token(&req, &admin_cfg.admin_token) {
-                return Ok(json_resp(
-                    StatusCode::UNAUTHORIZED,
-                    serde_json::to_vec(&json!({
-                        "error": "Valid SPECTRA_PG_ADMIN_TOKEN is required to execute SQL queries"
-                    }))
-                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
                 ));
             }
             let body_bytes = match req.into_body().collect().await {
                 Ok(c) => c.to_bytes(),
                 Err(e) => {
-                    return Ok(json_resp(
+                    return Ok(json_resp_cors(
                         StatusCode::BAD_REQUEST,
                         serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
                     ));
                 }
             };
             let payload: AdminSqlRequest = match serde_json::from_slice(&body_bytes) {
                 Ok(p) => p,
                 Err(e) => {
-                    return Ok(json_resp(
+                    return Ok(json_resp_cors(
                         StatusCode::BAD_REQUEST,
                         serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
                     ));
                 }
             };
             let requested_read_only = payload.read_only.unwrap_or(true);
             if !requested_read_only && !admin_cfg.allow_write_queries {
-                return Ok(json_resp(
+                return Ok(json_resp_cors(
                     StatusCode::FORBIDDEN,
                     serde_json::to_vec(&json!({
                         "error": "Write queries are disabled (admin.allow_write_queries = false). Run in read-only mode or enable write queries explicitly."
                     }))
                     .unwrap_or_default(),
+                    cors_origin.as_deref(),
                 ));
             }
             let opts = AdminQueryOptions {
@@ -879,11 +1012,12 @@ pub async fn handle_admin_request_with_config(
             match pool.execute_admin_sql(&payload.sql, opts).await {
                 Ok(res) => {
                     let body = serde_json::to_vec(&res).unwrap_or_default();
-                    Ok(json_resp(StatusCode::OK, body))
+                    Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
                 }
-                Err(e) => Ok(json_resp(
+                Err(e) => Ok(json_resp_cors(
                     StatusCode::BAD_REQUEST,
                     serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                    cors_origin.as_deref(),
                 )),
             }
         }
@@ -891,46 +1025,47 @@ pub async fn handle_admin_request_with_config(
         (Method::GET, "/api/v1/alerts/n-plus-one") => {
             let diag = observe.diagnostics_summary(0);
             let body = serde_json::to_vec(&diag.n_plus_one_alerts).unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::GET, "/api/v1/alerts/idle-in-tx") => {
             let diag = observe.diagnostics_summary(0);
             let body = serde_json::to_vec(&diag.idle_in_tx_alerts).unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::GET, "/api/v1/alerts/bloat") => {
             let diag = observe.diagnostics_summary(0);
             let body = serde_json::to_vec(&diag.bloat_alerts).unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::GET, "/api/v1/errors") => {
             let diag = observe.diagnostics_summary(0);
             let body = serde_json::to_vec(&diag.recent_errors).unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::GET, "/api/v1/explain-candidates") => {
             let diag = observe.diagnostics_summary(0);
             let body = serde_json::to_vec(&diag.shadow_explain_candidates).unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::GET, "/api/v1/catalog") => {
             let snap = catalog.snapshot();
             let body = serde_json::to_vec(&*snap).unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::POST, "/api/v1/correlate/operations") => {
             let body_bytes = match req.into_body().collect().await {
                 Ok(c) => c.to_bytes(),
                 Err(e) => {
-                    return Ok(json_resp(
+                    return Ok(json_resp_cors(
                         StatusCode::BAD_REQUEST,
                         serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
                     ));
                 }
             };
@@ -942,51 +1077,78 @@ pub async fn handle_admin_request_with_config(
                         payload.service,
                         payload.scalar_values,
                     );
-                    Ok(json_resp(
+                    Ok(json_resp_cors(
                         StatusCode::ACCEPTED,
                         serde_json::to_vec(&json!({ "registered": true })).unwrap_or_default(),
+                        cors_origin.as_deref(),
                     ))
                 }
-                Err(e) => Ok(json_resp(
+                Err(e) => Ok(json_resp_cors(
                     StatusCode::BAD_REQUEST,
                     serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                    cors_origin.as_deref(),
                 )),
             }
         }
 
-        _ => Ok(json_resp(
+        _ => Ok(json_resp_cors(
             StatusCode::NOT_FOUND,
             serde_json::to_vec(&json!({ "error": "Not found" })).unwrap_or_default(),
+            cors_origin.as_deref(),
         )),
     }
 }
 
-fn json_resp(status: StatusCode, body: Vec<u8>) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .header("access-control-allow-origin", "*")
-        .header("access-control-allow-methods", "GET, POST, OPTIONS")
-        .header(
-            "access-control-allow-headers",
-            "content-type, authorization, x-admin-token, x-spectra-admin-token",
-        )
-        .body(Full::new(Bytes::from(body)))
-        .unwrap()
+fn resolve_cors_origin(req_origin: Option<&str>, allowed: &[String]) -> Option<String> {
+    if allowed.is_empty() {
+        return None;
+    }
+    if allowed.iter().any(|o| o == "*") {
+        return Some("*".to_string());
+    }
+    let origin = req_origin?;
+    if allowed.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
+        Some(origin.to_string())
+    } else {
+        None
+    }
 }
 
-fn cors_preflight_resp() -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .header("access-control-allow-origin", "*")
-        .header("access-control-allow-methods", "GET, POST, OPTIONS")
-        .header(
-            "access-control-allow-headers",
-            "content-type, authorization, x-admin-token, x-spectra-admin-token",
-        )
-        .header("access-control-max-age", "86400")
-        .body(Full::new(Bytes::new()))
-        .unwrap()
+fn json_resp_cors(
+    status: StatusCode,
+    body: Vec<u8>,
+    cors_origin: Option<&str>,
+) -> Response<Full<Bytes>> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", "application/json");
+    if let Some(origin) = cors_origin {
+        builder = builder
+            .header("access-control-allow-origin", origin)
+            .header("access-control-allow-methods", "GET, POST, OPTIONS")
+            .header(
+                "access-control-allow-headers",
+                "content-type, authorization, x-admin-token, x-spectra-admin-token",
+            )
+            .header("vary", "Origin");
+    }
+    builder.body(Full::new(Bytes::from(body))).unwrap()
+}
+
+fn cors_preflight_resp(cors_origin: Option<&str>) -> Response<Full<Bytes>> {
+    let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
+    if let Some(origin) = cors_origin {
+        builder = builder
+            .header("access-control-allow-origin", origin)
+            .header("access-control-allow-methods", "GET, POST, OPTIONS")
+            .header(
+                "access-control-allow-headers",
+                "content-type, authorization, x-admin-token, x-spectra-admin-token",
+            )
+            .header("access-control-max-age", "86400")
+            .header("vary", "Origin");
+    }
+    builder.body(Full::new(Bytes::new())).unwrap()
 }
 
 fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
@@ -1034,9 +1196,34 @@ pub async fn handle_admin_request_routed_with_config(
     let path = req.uri().path().to_string();
     let raw_query = req.uri().query().map(|s| s.to_string());
     let query_db = extract_query_param(raw_query.as_deref(), "db");
+    let cors_origin = resolve_cors_origin(
+        req.headers().get("origin").and_then(|v| v.to_str().ok()),
+        &admin_cfg.cors_allowed_origins,
+    );
 
     if method == Method::OPTIONS {
-        return Ok(cors_preflight_resp());
+        return Ok(cors_preflight_resp(cors_origin.as_deref()));
+    }
+
+    let is_public_route = matches!(
+        (method.clone(), path.as_str()),
+        (Method::GET, "/")
+            | (Method::GET, "/ui")
+            | (Method::GET, "/favicon.svg")
+            | (Method::GET, "/favicon.ico")
+            | (Method::GET, "/healthz")
+            | (Method::GET, "/api/v1/status")
+    ) || (method == Method::GET && path == "/metrics" && !admin_cfg.require_auth_for_metrics);
+
+    if !is_public_route && !verify_admin_token(&req, &admin_cfg.admin_token) {
+        return Ok(json_resp_cors(
+            StatusCode::UNAUTHORIZED,
+            serde_json::to_vec(&json!({
+                "error": "Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints"
+            }))
+            .unwrap_or_default(),
+            cors_origin.as_deref(),
+        ));
     }
 
     match (method, path.as_str()) {
@@ -1071,7 +1258,7 @@ pub async fn handle_admin_request_routed_with_config(
                 "databases": dbs,
             }))
             .unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::GET, "/api/v1/status") => {
@@ -1088,7 +1275,7 @@ pub async fn handle_admin_request_routed_with_config(
                 "databases": dbs,
             }))
             .unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::GET, "/metrics") => {
@@ -1115,7 +1302,34 @@ pub async fn handle_admin_request_routed_with_config(
         (Method::GET, "/api/v1/pools") => {
             let snap = router.metrics_snapshot();
             let body = serde_json::to_vec(&snap).unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+        }
+
+        (Method::POST, "/api/v1/queries/clear") => {
+            let Some(db_name) = query_db else {
+                return Ok(json_resp_cors(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({
+                        "error": "Explicit ?db=<name> query parameter is required"
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ));
+            };
+            let Some(observe) = observe_registry.get(&db_name) else {
+                return Ok(json_resp_cors(
+                    StatusCode::NOT_FOUND,
+                    serde_json::to_vec(&json!({
+                        "error": format!("Database '{}' is not configured", db_name)
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ));
+            };
+            let cleared = observe.clear_queries();
+            let body = serde_json::to_vec(&json!({ "cleared": cleared, "database": db_name }))
+                .unwrap_or_default();
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::GET, "/api/v1/queries")
@@ -1126,21 +1340,23 @@ pub async fn handle_admin_request_routed_with_config(
         | (Method::GET, "/api/v1/errors")
         | (Method::GET, "/api/v1/explain-candidates") => {
             let Some(db_name) = query_db else {
-                return Ok(json_resp(
+                return Ok(json_resp_cors(
                     StatusCode::BAD_REQUEST,
                     serde_json::to_vec(&json!({
                         "error": "Explicit ?db=<name> query parameter is required"
                     }))
                     .unwrap_or_default(),
+                    cors_origin.as_deref(),
                 ));
             };
             let Some(observe) = observe_registry.get(&db_name) else {
-                return Ok(json_resp(
+                return Ok(json_resp_cors(
                     StatusCode::NOT_FOUND,
                     serde_json::to_vec(&json!({
                         "error": format!("Database '{}' is not configured", db_name)
                     }))
                     .unwrap_or_default(),
+                    cors_origin.as_deref(),
                 ));
             };
             let body = match path.as_str() {
@@ -1167,73 +1383,70 @@ pub async fn handle_admin_request_routed_with_config(
                 _ => Ok(Vec::new()),
             }
             .unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::POST, "/api/v1/query") => {
             if !admin_cfg.enable_sql_runner {
-                return Ok(json_resp(
+                return Ok(json_resp_cors(
                     StatusCode::FORBIDDEN,
                     serde_json::to_vec(&json!({
                         "error": "Admin SQL Runner is disabled (admin.enable_sql_runner = false)"
                     }))
                     .unwrap_or_default(),
-                ));
-            }
-            if !verify_admin_token(&req, &admin_cfg.admin_token) {
-                return Ok(json_resp(
-                    StatusCode::UNAUTHORIZED,
-                    serde_json::to_vec(&json!({
-                        "error": "Valid SPECTRA_PG_ADMIN_TOKEN is required to execute SQL queries"
-                    }))
-                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
                 ));
             }
             let body_bytes = match req.into_body().collect().await {
                 Ok(c) => c.to_bytes(),
                 Err(e) => {
-                    return Ok(json_resp(
+                    return Ok(json_resp_cors(
                         StatusCode::BAD_REQUEST,
                         serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
                     ));
                 }
             };
             let payload: AdminSqlRequest = match serde_json::from_slice(&body_bytes) {
                 Ok(p) => p,
                 Err(e) => {
-                    return Ok(json_resp(
+                    return Ok(json_resp_cors(
                         StatusCode::BAD_REQUEST,
                         serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
                     ));
                 }
             };
             let target_db = payload.database.filter(|d| !d.is_empty()).or(query_db);
             let Some(db_name) = target_db else {
-                return Ok(json_resp(
+                return Ok(json_resp_cors(
                     StatusCode::BAD_REQUEST,
                     serde_json::to_vec(&json!({
                         "error": "Explicit 'database' field or ?db=<name> query parameter is required"
                     }))
                     .unwrap_or_default(),
+                    cors_origin.as_deref(),
                 ));
             };
             let Some(pool) = router.get_pool(&db_name) else {
-                return Ok(json_resp(
+                return Ok(json_resp_cors(
                     StatusCode::NOT_FOUND,
                     serde_json::to_vec(&json!({
                         "error": format!("Database '{}' is not configured", db_name)
                     }))
                     .unwrap_or_default(),
+                    cors_origin.as_deref(),
                 ));
             };
             let requested_read_only = payload.read_only.unwrap_or(true);
             if !requested_read_only && !admin_cfg.allow_write_queries {
-                return Ok(json_resp(
+                return Ok(json_resp_cors(
                     StatusCode::FORBIDDEN,
                     serde_json::to_vec(&json!({
                         "error": "Write queries are disabled (admin.allow_write_queries = false). Run in read-only mode or enable write queries explicitly."
                     }))
                     .unwrap_or_default(),
+                    cors_origin.as_deref(),
                 ));
             }
             let opts = AdminQueryOptions {
@@ -1250,46 +1463,50 @@ pub async fn handle_admin_request_routed_with_config(
             match pool.execute_admin_sql(&payload.sql, opts).await {
                 Ok(res) => {
                     let body = serde_json::to_vec(&res).unwrap_or_default();
-                    Ok(json_resp(StatusCode::OK, body))
+                    Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
                 }
-                Err(e) => Ok(json_resp(
+                Err(e) => Ok(json_resp_cors(
                     StatusCode::BAD_REQUEST,
                     serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                    cors_origin.as_deref(),
                 )),
             }
         }
 
         (Method::GET, "/api/v1/catalog") => {
             let Some(db_name) = query_db else {
-                return Ok(json_resp(
+                return Ok(json_resp_cors(
                     StatusCode::BAD_REQUEST,
                     serde_json::to_vec(&json!({
                         "error": "Explicit ?db=<name> query parameter is required"
                     }))
                     .unwrap_or_default(),
+                    cors_origin.as_deref(),
                 ));
             };
             let Some(catalog) = catalog_registry.get(&db_name) else {
-                return Ok(json_resp(
+                return Ok(json_resp_cors(
                     StatusCode::NOT_FOUND,
                     serde_json::to_vec(&json!({
                         "error": format!("Database '{}' is not configured", db_name)
                     }))
                     .unwrap_or_default(),
+                    cors_origin.as_deref(),
                 ));
             };
             let snap = catalog.snapshot();
             let body = serde_json::to_vec(&*snap).unwrap_or_default();
-            Ok(json_resp(StatusCode::OK, body))
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
         (Method::POST, "/api/v1/correlate/operations") => {
             let body_bytes = match req.into_body().collect().await {
                 Ok(c) => c.to_bytes(),
                 Err(e) => {
-                    return Ok(json_resp(
+                    return Ok(json_resp_cors(
                         StatusCode::BAD_REQUEST,
                         serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
                     ));
                 }
             };
@@ -1297,21 +1514,23 @@ pub async fn handle_admin_request_routed_with_config(
                 Ok(payload) => {
                     let target_db = payload.database.filter(|d| !d.is_empty()).or(query_db);
                     let Some(db_name) = target_db else {
-                        return Ok(json_resp(
+                        return Ok(json_resp_cors(
                             StatusCode::BAD_REQUEST,
                             serde_json::to_vec(&json!({
                                 "error": "Explicit 'database' field or ?db=<name> query parameter is required"
                             }))
                             .unwrap_or_default(),
+                            cors_origin.as_deref(),
                         ));
                     };
                     let Some(observe) = observe_registry.get(&db_name) else {
-                        return Ok(json_resp(
+                        return Ok(json_resp_cors(
                             StatusCode::NOT_FOUND,
                             serde_json::to_vec(&json!({
                                 "error": format!("Database '{}' is not configured", db_name)
                             }))
                             .unwrap_or_default(),
+                            cors_origin.as_deref(),
                         ));
                     };
                     observe.register_external_operation(
@@ -1320,22 +1539,25 @@ pub async fn handle_admin_request_routed_with_config(
                         payload.service,
                         payload.scalar_values,
                     );
-                    Ok(json_resp(
+                    Ok(json_resp_cors(
                         StatusCode::ACCEPTED,
                         serde_json::to_vec(&json!({ "registered": true, "database": db_name }))
                             .unwrap_or_default(),
+                        cors_origin.as_deref(),
                     ))
                 }
-                Err(e) => Ok(json_resp(
+                Err(e) => Ok(json_resp_cors(
                     StatusCode::BAD_REQUEST,
                     serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                    cors_origin.as_deref(),
                 )),
             }
         }
 
-        _ => Ok(json_resp(
+        _ => Ok(json_resp_cors(
             StatusCode::NOT_FOUND,
             serde_json::to_vec(&json!({ "error": "Not found" })).unwrap_or_default(),
+            cors_origin.as_deref(),
         )),
     }
 }
@@ -1662,5 +1884,85 @@ url = "postgresql://postgres:postgres@127.0.0.1:5432/spectrapg"
         assert_eq!(filter.cache_hit, Some(false));
         assert_eq!(filter.tx_id, Some(42));
         assert_eq!(filter.limit, 50);
+    }
+
+    #[test]
+    fn test_observability_env_vars_and_cors_policy() {
+        let env = vec![
+            (
+                "SPECTRA_PG__OBSERVABILITY__CAPTURE_MODE".to_string(),
+                "slow_and_errors".to_string(),
+            ),
+            (
+                "SPECTRA_PG__OBSERVABILITY__PARAM_CAPTURE_MODE".to_string(),
+                "none".to_string(),
+            ),
+            (
+                "SPECTRA_PG__OBSERVABILITY__MAX_BUFFER_BYTES".to_string(),
+                "4194304".to_string(),
+            ),
+            (
+                "SPECTRA_PG__OBSERVABILITY__RETENTION_SECS".to_string(),
+                "900".to_string(),
+            ),
+            (
+                "SPECTRA_PG__OBSERVABILITY__LOG_SINK__MODE".to_string(),
+                "rotating_file".to_string(),
+            ),
+            (
+                "SPECTRA_PG__OBSERVABILITY__LOG_SINK__FILTER".to_string(),
+                "captured".to_string(),
+            ),
+            (
+                "SPECTRA_PG__OBSERVABILITY__LOG_SINK__FILE_PATH".to_string(),
+                "/var/log/spectrapg/queries-{db}.jsonl".to_string(),
+            ),
+            (
+                "SPECTRA_PG__OBSERVABILITY__LOG_SINK__MAX_FILE_BYTES".to_string(),
+                "10485760".to_string(),
+            ),
+            (
+                "SPECTRA_PG__OBSERVABILITY__LOG_SINK__MAX_FILES".to_string(),
+                "3".to_string(),
+            ),
+            (
+                "SPECTRA_PG__ADMIN__CORS_ALLOWED_ORIGINS".to_string(),
+                "https://admin.internal, https://ops.internal".to_string(),
+            ),
+            (
+                "SPECTRA_PG__ADMIN__REQUIRE_AUTH_FOR_METRICS".to_string(),
+                "true".to_string(),
+            ),
+        ];
+
+        let cfg = SpectraPgConfig::load_with_env(Some("/nonexistent.toml"), &[], &env).unwrap();
+        assert_eq!(cfg.observability.capture_mode, QueryCaptureMode::SlowAndErrors);
+        assert_eq!(cfg.observability.param_capture_mode, ParamCaptureMode::None);
+        assert_eq!(cfg.observability.max_buffer_bytes, 4_194_304);
+        assert_eq!(cfg.observability.retention_secs, 900);
+        assert_eq!(cfg.observability.log_sink.mode, LogSinkMode::RotatingFile);
+        assert_eq!(cfg.observability.log_sink.filter, LogSinkFilter::Captured);
+        assert_eq!(
+            cfg.observability.log_sink.file_path,
+            "/var/log/spectrapg/queries-{db}.jsonl"
+        );
+        assert_eq!(cfg.observability.log_sink.max_file_bytes, 10_485_760);
+        assert_eq!(cfg.observability.log_sink.max_files, 3);
+        assert!(cfg.admin.require_auth_for_metrics);
+
+        // Default CORS policy (empty allowlist) must NOT emit Access-Control-Allow-Origin
+        assert_eq!(resolve_cors_origin(Some("https://evil.example"), &[]), None);
+        let default_resp = json_resp_cors(StatusCode::OK, b"{}".to_vec(), None);
+        assert!(default_resp.headers().get("access-control-allow-origin").is_none());
+
+        // Configured allowlist only reflects exact matches
+        assert_eq!(
+            resolve_cors_origin(Some("https://admin.internal"), &cfg.admin.cors_allowed_origins),
+            Some("https://admin.internal".to_string())
+        );
+        assert_eq!(
+            resolve_cors_origin(Some("https://evil.example"), &cfg.admin.cors_allowed_origins),
+            None
+        );
     }
 }
