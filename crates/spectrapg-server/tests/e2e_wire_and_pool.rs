@@ -478,14 +478,14 @@ async fn test_e2e_session_set_reset_isolation_and_set_local_scoping() {
         "Virtual SET while idle must not check out a backend connection"
     );
 
-    // 2. Client A executes a query -> SpectraPG checks out Backend #1 and syncs `SET search_path = 'tenant_a';`
+    // 2. Client A executes a query -> SpectraPG checks out Backend #1 and syncs `SET search_path = "tenant_a";`
     let _ = client_a.simple_query("SELECT 1").await.unwrap();
     {
         let qlog = backend_queries.lock().unwrap();
         assert!(
             qlog.iter()
-                .any(|q| q.contains("SET search_path = 'tenant_a';")),
-            "Expected Backend #1 to receive SET search_path = 'tenant_a'; got {:?}",
+                .any(|q| q.contains(r#"SET search_path = "tenant_a";"#)),
+            r#"Expected Backend #1 to receive SET search_path = "tenant_a"; got {:?}"#,
             *qlog
         );
     }

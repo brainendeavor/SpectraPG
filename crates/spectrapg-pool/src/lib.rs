@@ -38,7 +38,7 @@ pub enum PoolMode {
 }
 
 /// Configuration for the `SpectraPG` transaction pooler.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PoolConfig {
     pub upstream_addr: String,
     pub upstream_user: String,
@@ -53,6 +53,29 @@ pub struct PoolConfig {
     /// Empty means any user is allowed.
     #[serde(default)]
     pub allowed_users: Vec<String>,
+}
+
+impl std::fmt::Debug for PoolConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolConfig")
+            .field("upstream_addr", &self.upstream_addr)
+            .field("upstream_user", &self.upstream_user)
+            .field(
+                "upstream_password",
+                &self.upstream_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("upstream_database", &self.upstream_database)
+            .field("pool_size", &self.pool_size)
+            .field("pool_mode", &self.pool_mode)
+            .field("global_statement_cache", &self.global_statement_cache)
+            .field(
+                "max_cached_statements_per_backend",
+                &self.max_cached_statements_per_backend,
+            )
+            .field("admin_databases", &self.admin_databases)
+            .field("allowed_users", &self.allowed_users)
+            .finish()
+    }
 }
 
 impl Default for PoolConfig {
@@ -293,9 +316,7 @@ impl BackendConn {
         }
         for (k, v) in desired {
             if self.applied_session_vars.get(k) != Some(v) {
-                let safe_k = k.replace('"', "");
-                let safe_v = v.replace('\'', "''");
-                diff_sql.push_str(&format!("SET {} = '{}';", safe_k, safe_v));
+                diff_sql.push_str(&format_set_session_var_sql(k, v));
                 self.applied_session_vars.insert(k.clone(), v.clone());
             }
         }
@@ -770,6 +791,20 @@ impl TransactionPool {
             },
         );
 
+        let mut initial_session_vars = HashMap::new();
+        if let Some(opts) = startup_params.get("options") {
+            for (k, v) in parse_startup_options(opts) {
+                if k == "application_name" && !startup_params.contains_key("application_name") {
+                    application_name = v.clone();
+                } else {
+                    initial_session_vars.insert(k, v);
+                }
+            }
+        }
+        if let Some(sp) = startup_params.get("search_path") {
+            initial_session_vars.insert("search_path".to_string(), sp.clone());
+        }
+
         let res = self
             .client_loop(
                 client_id,
@@ -780,6 +815,7 @@ impl TransactionPool {
                 &database,
                 &mut application_name,
                 is_admin_db,
+                initial_session_vars,
             )
             .await;
 
@@ -811,6 +847,7 @@ impl TransactionPool {
         database: &str,
         application_name: &mut String,
         is_admin_db: bool,
+        initial_session_vars: HashMap<String, String>,
     ) -> Result<()> {
         // Client-local virtual prepared statement table: `client_stmt_name -> global_name (SPECTRA_P_*)`
         let mut client_stmts: HashMap<String, CachedStatementDef> = HashMap::new();
@@ -819,8 +856,8 @@ impl TransactionPool {
             String,
             (CachedStatementDef, Vec<i16>, Vec<Option<Bytes>>),
         > = HashMap::new();
-        // Session-level SET variables tracked across transaction checkouts
-        let mut session_vars: HashMap<String, String> = HashMap::new();
+        // Session-level SET variables tracked across transaction checkouts (seeded from PGv3 startup options)
+        let mut session_vars: HashMap<String, String> = initial_session_vars;
         // Transaction-scoped SET LOCAL variables (cleared automatically when transaction returns to Idle)
         let mut tx_local_tags: HashMap<String, String> = HashMap::new();
 
@@ -881,7 +918,7 @@ impl TransactionPool {
                                         ci.application_name = value.clone();
                                     }
                                 }
-                                session_vars.insert(key.clone(), value.clone());
+                                session_vars.insert(key.to_ascii_lowercase(), value.clone());
                                 let mut resp = BytesMut::new();
                                 resp.put_slice(&encode_command_complete("SET"));
                                 resp.put_slice(&encode_ready_for_query(TxState::Idle));
@@ -2077,6 +2114,84 @@ impl PoolRouter {
     }
 }
 
+/// Formats a PostgreSQL session `SET` statement for `BackendConn::sync_session_vars`.
+///
+/// `search_path` requires a comma-separated list of schema identifiers (NOT a single quoted string,
+/// which PostgreSQL interprets as a single literal schema name containing commas).
+pub(crate) fn format_set_session_var_sql(key: &str, value: &str) -> String {
+    let safe_k = key.replace('"', "");
+    let trimmed_v = value.trim();
+    if trimmed_v.eq_ignore_ascii_case("DEFAULT") {
+        return format!("RESET {};", safe_k);
+    }
+    if safe_k.eq_ignore_ascii_case("search_path") {
+        let schemas: Vec<String> = trimmed_v
+            .split(',')
+            .map(|s| s.trim().trim_matches('"').trim_matches('\''))
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
+            .collect();
+        if schemas.is_empty() {
+            return "RESET search_path;".to_string();
+        }
+        return format!("SET search_path = {};", schemas.join(", "));
+    }
+    let safe_v = trimmed_v.replace('\'', "''");
+    format!("SET {} = '{}';", safe_k, safe_v)
+}
+
+/// Parses PostgreSQL `StartupMessage` `options` strings (e.g. `-csearch_path=app_schema,public`,
+/// `-c search_path=app_schema,public`, or `--search_path=app_schema,public`) into session GUC pairs.
+pub(crate) fn parse_startup_options(options: &str) -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = options.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                current.push(next);
+            }
+        } else if ch.is_ascii_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        let kv = if tok == "-c" {
+            i += 1;
+            tokens.get(i).map(|s| s.as_str())
+        } else if let Some(rest) = tok.strip_prefix("-c") {
+            Some(rest)
+        } else if let Some(rest) = tok.strip_prefix("--") {
+            Some(rest)
+        } else {
+            None
+        };
+
+        if let Some(pair) = kv {
+            if let Some((k, v)) = pair.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().trim_matches('\'').to_string();
+                if !key.is_empty() {
+                    vars.insert(key, val);
+                }
+            }
+        }
+        i += 1;
+    }
+    vars
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2138,6 +2253,45 @@ mod tests {
         assert_eq!(
             WireFrame::try_read(&mut cfg_buf).unwrap().unwrap().tag,
             b'T'
+        );
+    }
+
+    #[test]
+    fn test_format_set_session_var_sql_search_path() {
+        assert_eq!(
+            format_set_session_var_sql("search_path", "app_schema, public"),
+            "SET search_path = \"app_schema\", \"public\";"
+        );
+        assert_eq!(
+            format_set_session_var_sql("SEARCH_PATH", "\"$user\", public"),
+            "SET search_path = \"$user\", \"public\";"
+        );
+        assert_eq!(
+            format_set_session_var_sql("search_path", "DEFAULT"),
+            "RESET search_path;"
+        );
+        assert_eq!(
+            format_set_session_var_sql("application_name", "my-app"),
+            "SET application_name = 'my-app';"
+        );
+    }
+
+    #[test]
+    fn test_parse_startup_options() {
+        let vars = parse_startup_options("-csearch_path=app_schema,public");
+        assert_eq!(
+            vars.get("search_path").map(String::as_str),
+            Some("app_schema,public")
+        );
+
+        let vars2 = parse_startup_options("-c search_path=analytics,public --statement_timeout=5000");
+        assert_eq!(
+            vars2.get("search_path").map(String::as_str),
+            Some("analytics,public")
+        );
+        assert_eq!(
+            vars2.get("statement_timeout").map(String::as_str),
+            Some("5000")
         );
     }
 }
