@@ -7,7 +7,8 @@ use spectrapg_observe::{ObservabilityEngine, WireTapEvent};
 use spectrapg_protocol::{
     BackendMessage, FieldDescription, FrontendMessage, PgWireError, ScramSha256Client,
     SessionCommand, StartupPacket, TxState, WireFrame, classify_sql_command,
-    compute_pg_md5_password, compute_statement_hash, encode_auth_ok, encode_backend_key_data,
+    compute_pg_md5_password, compute_statement_hash, compute_statement_hash_scoped, encode_auth_ok,
+    encode_backend_key_data,
     encode_close_complete, encode_close_frame, encode_command_complete, encode_describe_frame,
     encode_error_response, encode_parameter_status, encode_parse_complete, encode_parse_frame,
     encode_password_message, encode_ready_for_query, encode_simple_query_frame,
@@ -1085,7 +1086,11 @@ impl TransactionPool {
                         query,
                         param_oids,
                     } => {
-                        let global_name = compute_statement_hash(&query, &param_oids);
+                        let global_name = compute_statement_hash_scoped(
+                            &query,
+                            &param_oids,
+                            session_vars.get("search_path").map(String::as_str),
+                        );
                         let existing_def =
                             self.global_statements.read().get(&global_name).cloned();
 
@@ -2293,5 +2298,18 @@ mod tests {
             vars2.get("statement_timeout").map(String::as_str),
             Some("5000")
         );
+    }
+
+    #[test]
+    fn test_statement_hash_scoped_by_search_path() {
+        let sql = "SELECT version FROM schema_migrations";
+        let h_tenant_a = compute_statement_hash_scoped(sql, &[], Some("tenant_a, public"));
+        let h_tenant_a_compact = compute_statement_hash_scoped(sql, &[], Some("tenant_a,public"));
+        let h_tenant_b = compute_statement_hash_scoped(sql, &[], Some("tenant_b, public"));
+        let h_default = compute_statement_hash(sql, &[]);
+
+        assert_eq!(h_tenant_a, h_tenant_a_compact);
+        assert_ne!(h_tenant_a, h_tenant_b);
+        assert_ne!(h_tenant_a, h_default);
     }
 }

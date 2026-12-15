@@ -19,8 +19,8 @@ pub use frame::{
     encode_ssl_rejection, encode_sync_frame, encode_text_result_set, rewrite_bind_frame_stmt,
 };
 pub use hash::{
-    SessionCommand, classify_sql_command, compute_statement_hash, extract_optional_trace_tags,
-    normalize_sql,
+    SessionCommand, classify_sql_command, compute_statement_hash, compute_statement_hash_scoped,
+    extract_optional_trace_tags, normalize_sql,
 };
 
 #[cfg(test)]

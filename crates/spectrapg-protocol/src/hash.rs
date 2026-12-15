@@ -4,12 +4,33 @@ use std::collections::HashMap;
 /// Computes the deterministic global prepared statement identifier (`SPECTRA_P_<16_hex_chars>`)
 /// from the normalized SQL query text and parameter OID list.
 pub fn compute_statement_hash(sql: &str, param_oids: &[u32]) -> String {
+    compute_statement_hash_scoped(sql, param_oids, None)
+}
+
+/// Computes a `search_path`-scoped global prepared statement identifier so clients sharing a
+/// transaction pool with different `search_path` schemas never collide on cached backend statements.
+pub fn compute_statement_hash_scoped(
+    sql: &str,
+    param_oids: &[u32],
+    search_path: Option<&str>,
+) -> String {
     let normalized = normalize_sql(sql);
     let mut hasher = Sha256::new();
     hasher.update(normalized.as_bytes());
     hasher.update([0u8]);
     for &oid in param_oids {
         hasher.update(oid.to_be_bytes());
+    }
+    if let Some(sp) = search_path {
+        let norm_sp: Vec<&str> = sp
+            .split(',')
+            .map(|s| s.trim().trim_matches('"').trim_matches('\''))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !norm_sp.is_empty() {
+            hasher.update([0u8]);
+            hasher.update(norm_sp.join(",").as_bytes());
+        }
     }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(26);
