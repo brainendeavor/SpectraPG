@@ -62,7 +62,7 @@ cargo run --release -p spectrapg-server -- \
   --rest 0.0.0.0:3000
 ```
 
-Or configure via [`spectra-pg.toml`](file:///Users/bmo/code/SpectraPG/spectra-pg.toml) and `SPECTRA_PG__*` environment variables.
+Or configure via [`spectra-pg.toml`](spectra-pg.toml) and `SPECTRA_PG__*` environment variables.
 
 ---
 
@@ -70,19 +70,19 @@ Or configure via [`spectra-pg.toml`](file:///Users/bmo/code/SpectraPG/spectra-pg
 
 | Crate | Description |
 | :--- | :--- |
-| [`spectrapg-protocol`](file:///Users/bmo/code/SpectraPG/crates/spectrapg-protocol/src/lib.rs) | Zero-copy PGv3 wire framing (`WireFrame`), startup packets, Extended Protocol rewriters, and `$1..$N` binary/text decoders. |
-| [`spectrapg-catalog`](file:///Users/bmo/code/SpectraPG/crates/spectrapg-catalog/src/lib.rs) | Live `pg_catalog` introspection, OID dictionary, and bidirectional foreign-key relational graph. |
-| [`spectrapg-pool`](file:///Users/bmo/code/SpectraPG/crates/spectrapg-pool/src/lib.rs) | Smart transaction pooler, `SPECTRA_P_<hash>` global prepared statement remapper, session state coordinator, and `PgBouncer` admin console. |
-| [`spectrapg-observe`](file:///Users/bmo/code/SpectraPG/crates/spectrapg-observe/src/lib.rs) | Off-hot-path diagnostics engine (N+1 detector, idle-in-tx tracker, bloat inspector, error reconstructor) & optional Spectra causal correlator. |
-| [`spectrapg-rest`](file:///Users/bmo/code/SpectraPG/crates/spectrapg-rest/src/lib.rs) | PostgREST-compatible HTTP/JSON CRUD, foreign-key embedding, RPC compiler, and OpenAPI 3.1 generator. |
-| [`spectrapg-server`](file:///Users/bmo/code/SpectraPG/crates/spectrapg-server/src/lib.rs) | Main binary (`spectrapg`), CLI/TOML configuration, and `:6433` Admin UI & Prometheus server. |
+| [`spectrapg-protocol`](crates/spectrapg-protocol/src/lib.rs) | Zero-copy PGv3 wire framing (`WireFrame`), startup packets, Extended Protocol rewriters, and `$1..$N` binary/text decoders. |
+| [`spectrapg-catalog`](crates/spectrapg-catalog/src/lib.rs) | Live `pg_catalog` introspection, OID dictionary, and bidirectional foreign-key relational graph. |
+| [`spectrapg-pool`](crates/spectrapg-pool/src/lib.rs) | Smart transaction pooler, `SPECTRA_P_<hash>` global prepared statement remapper, session state coordinator, and `PgBouncer` admin console. |
+| [`spectrapg-observe`](crates/spectrapg-observe/src/lib.rs) | Off-hot-path diagnostics engine (N+1 detector, idle-in-tx tracker, bloat inspector, error reconstructor) & optional Spectra causal correlator. |
+| [`spectrapg-rest`](crates/spectrapg-rest/src/lib.rs) | PostgREST-compatible HTTP/JSON CRUD, foreign-key embedding, RPC compiler, and OpenAPI 3.1 generator. |
+| [`spectrapg-server`](crates/spectrapg-server/src/lib.rs) | Main binary (`spectrapg`), CLI/TOML configuration, and `:6433` Admin UI & Prometheus server. |
 
 ---
 
 ## Documentation
 
-- [Architecture Overview](file:///Users/bmo/code/SpectraPG/docs/architecture.md)
-- [Multi-Database Upstreams & Strict Isolation Strategy](file:///Users/bmo/code/SpectraPG/docs/multi-database-isolation.md)
-- [PGv3 Wire Protocol & Global Statement Pooling](file:///Users/bmo/code/SpectraPG/docs/wire-protocol-and-pooling.md)
-- [PostgREST Automated CRUD & RPC Layer](file:///Users/bmo/code/SpectraPG/docs/postgrest-crud-api.md)
-- [Spectra Ecosystem Progressive Integration (`SpectraGQL` & `SpectraFlux`)](file:///Users/bmo/code/SpectraPG/docs/spectra-ecosystem-integration.md)
+- [Architecture Overview](docs/architecture.md)
+- [Multi-Database Upstreams & Strict Isolation Strategy](docs/multi-database-isolation.md)
+- [PGv3 Wire Protocol & Global Statement Pooling](docs/wire-protocol-and-pooling.md)
+- [PostgREST Automated CRUD & RPC Layer](docs/postgrest-crud-api.md)
+- [Spectra Ecosystem Progressive Integration (`SpectraGQL` & `SpectraFlux`)](docs/spectra-ecosystem-integration.md)
