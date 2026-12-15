@@ -408,6 +408,25 @@ impl SpectraPgConfig {
     }
 }
 
+/// Redacts password credentials from a PostgreSQL URL or `<name>=<url>` spec before logging/errors.
+fn redact_url_credentials(input: &str) -> String {
+    let Some(scheme_pos) = input.find("://") else {
+        return input.to_string();
+    };
+    let after_scheme = &input[scheme_pos + 3..];
+    let Some(at_pos) = after_scheme.rfind('@') else {
+        return input.to_string();
+    };
+    let auth = &after_scheme[..at_pos];
+    let rest = &after_scheme[at_pos..];
+    let redacted_auth = if let Some((user, _)) = auth.split_once(':') {
+        format!("{}:[REDACTED]", user)
+    } else {
+        auth.to_string()
+    };
+    format!("{}://{}{}", &input[..scheme_pos], redacted_auth, rest)
+}
+
 fn parse_database_spec(spec: &str) -> Result<(String, String)> {
     let trimmed = spec.trim();
     if trimmed.starts_with("postgresql://") || trimmed.starts_with("postgres://") {
@@ -415,7 +434,7 @@ fn parse_database_spec(spec: &str) -> Result<(String, String)> {
         if pcfg.upstream_database.is_empty() || pcfg.upstream_database == "*" {
             return Err(anyhow!(
                 "Database URL must specify an explicit database name: {}",
-                trimmed
+                redact_url_credentials(trimmed)
             ));
         }
         return Ok((pcfg.upstream_database, trimmed.to_string()));
@@ -423,7 +442,7 @@ fn parse_database_spec(spec: &str) -> Result<(String, String)> {
     let (name, url) = trimmed.split_once('=').ok_or_else(|| {
         anyhow!(
             "Invalid --database / SPECTRA_PG__DATABASES entry '{}': expected <name>=<postgresql://...> or <postgresql://...>",
-            trimmed
+            redact_url_credentials(trimmed)
         )
     })?;
     let name = name.trim();
@@ -431,7 +450,7 @@ fn parse_database_spec(spec: &str) -> Result<(String, String)> {
     if name.is_empty() || name == "*" {
         return Err(anyhow!(
             "Wildcard or empty database names are not permitted: '{}'",
-            trimmed
+            redact_url_credentials(trimmed)
         ));
     }
     let _ = PoolConfig::from_postgres_url(url, 1)?;
@@ -1040,6 +1059,9 @@ const ADMIN_DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     <table id="q-table"><thead><tr><th>ID</th><th>DB</th><th>App</th><th>Hash</th><th>Cache</th><th>Duration</th><th>Rows</th><th>Correlation</th><th>SQL</th></tr></thead><tbody></tbody></table>
   </div>
   <script>
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
     let selectedDb = null;
     document.getElementById('db-select').addEventListener('change', (e) => {
       selectedDb = e.target.value;
@@ -1054,27 +1076,28 @@ const ADMIN_DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
         selectedDb = dbNames[0] || '';
       }
       if (sel.options.length !== dbNames.length || Array.from(sel.options).some((o, i) => o.value !== dbNames[i])) {
-        sel.innerHTML = dbNames.map(n => `<option value="${n}" ${n === selectedDb ? 'selected' : ''}>${n}</option>`).join('');
+        sel.innerHTML = dbNames.map(n => `<option value="${esc(n)}" ${n === selectedDb ? 'selected' : ''}>${esc(n)}</option>`).join('');
       }
       document.querySelector('#pools-table tbody').innerHTML = poolList.map(p => `
-        <tr><td>${p.database}</td><td>${p.pool_mode}</td><td>${p.active_backends} / ${p.idle_backends} / ${p.max_pool_size}</td><td>${p.active_clients} / ${p.waiting_clients}</td><td>${p.total_queries}</td><td>${p.total_statement_cache_hits}</td><td>${p.paused ? '<span class="badge badge-warn">PAUSED</span>' : '<span class="badge badge-ok">ACTIVE</span>'}</td></tr>
+        <tr><td>${esc(p.database)}</td><td>${esc(p.pool_mode)}</td><td>${Number(p.active_backends) || 0} / ${Number(p.idle_backends) || 0} / ${Number(p.max_pool_size) || 0}</td><td>${Number(p.active_clients) || 0} / ${Number(p.waiting_clients) || 0}</td><td>${Number(p.total_queries) || 0}</td><td>${Number(p.total_statement_cache_hits) || 0}</td><td>${p.paused ? '<span class="badge badge-warn">PAUSED</span>' : '<span class="badge badge-ok">ACTIVE</span>'}</td></tr>
       `).join('');
 
       const diagUrl = selectedDb ? `/api/v1/diagnostics?db=${encodeURIComponent(selectedDb)}` : '/api/v1/diagnostics';
       const diag = await fetch(diagUrl).then(r => r.json());
       document.getElementById('n1-db-label').textContent = selectedDb ? `[${selectedDb}]` : '';
       document.getElementById('q-db-label').textContent = selectedDb ? `[${selectedDb}]` : '';
+      const safeDb = esc(selectedDb || '-');
       document.getElementById('stats').innerHTML = `
-        <div class="stat"><div class="stat-label">Active / Idle Backends</div><div class="stat-val">${pools.active_backends} / ${pools.idle_backends}</div></div>
-        <div class="stat"><div class="stat-label">DB Queries (${selectedDb || '-'})</div><div class="stat-val">${diag.total_queries || 0}</div></div>
-        <div class="stat"><div class="stat-label">Stmt Cache Hits (${selectedDb || '-'})</div><div class="stat-val">${diag.statement_cache_hits || 0}</div></div>
-        <div class="stat"><div class="stat-label">N+1 Burst Alerts (${selectedDb || '-'})</div><div class="stat-val" style="color:#f59e0b">${(diag.n_plus_one_alerts || []).length}</div></div>
+        <div class="stat"><div class="stat-label">Active / Idle Backends</div><div class="stat-val">${Number(pools.active_backends) || 0} / ${Number(pools.idle_backends) || 0}</div></div>
+        <div class="stat"><div class="stat-label">DB Queries (${safeDb})</div><div class="stat-val">${Number(diag.total_queries) || 0}</div></div>
+        <div class="stat"><div class="stat-label">Stmt Cache Hits (${safeDb})</div><div class="stat-val">${Number(diag.statement_cache_hits) || 0}</div></div>
+        <div class="stat"><div class="stat-label">N+1 Burst Alerts (${safeDb})</div><div class="stat-val" style="color:#f59e0b">${(diag.n_plus_one_alerts || []).length}</div></div>
       `;
       document.querySelector('#n1-table tbody').innerHTML = (diag.n_plus_one_alerts || []).map(a => `
-        <tr><td>${a.application_name}</td><td>${a.statement_hash}</td><td><span class="badge badge-warn">${a.execution_count}x</span></td><td>${a.total_duration_us}µs</td><td><div>${a.sql_template}</div><div style="color:#38bdf8;margin-top:4px">${a.recommendation}</div></td></tr>
+        <tr><td>${esc(a.application_name)}</td><td>${esc(a.statement_hash)}</td><td><span class="badge badge-warn">${Number(a.execution_count) || 0}x</span></td><td>${Number(a.total_duration_us) || 0}µs</td><td><div>${esc(a.sql_template)}</div><div style="color:#38bdf8;margin-top:4px">${esc(a.recommendation)}</div></td></tr>
       `).join('') || '<tr><td colspan="5" style="color:#94a3b8">No N+1 query bursts detected.</td></tr>';
       document.querySelector('#q-table tbody').innerHTML = (diag.recent_queries || []).slice(0, 25).map(q => `
-        <tr><td>#${q.id}</td><td>${q.database}</td><td>${q.application_name}</td><td>${q.statement_hash}</td><td>${q.cache_hit ? '<span class="badge badge-ok">HIT</span>' : 'MISS'}</td><td>${q.duration_us}µs</td><td>${q.rows_returned}</td><td>${q.correlation ? q.correlation.operation_name : '-'}</td><td>${q.reconstructed_sql || q.sql}</td></tr>
+        <tr><td>#${Number(q.id) || 0}</td><td>${esc(q.database)}</td><td>${esc(q.application_name)}</td><td>${esc(q.statement_hash)}</td><td>${q.cache_hit ? '<span class="badge badge-ok">HIT</span>' : 'MISS'}</td><td>${Number(q.duration_us) || 0}µs</td><td>${Number(q.rows_returned) || 0}</td><td>${q.correlation ? esc(q.correlation.operation_name) : '-'}</td><td>${esc(q.reconstructed_sql || q.sql)}</td></tr>
       `).join('');
     }
     refresh();
@@ -1161,8 +1184,32 @@ url = "postgresql://postgres:postgres@127.0.0.1:5432/spectrapg"
 
         let cli_wildcard = vec![
             "-d".to_string(),
-            "*=postgresql://postgres:postgres@127.0.0.1:5432/postgres".to_string(),
+            "*=postgresql://postgres:super_secret_pw@127.0.0.1:5432/postgres".to_string(),
         ];
-        assert!(SpectraPgConfig::load_with_env(Some("/nonexistent.toml"), &cli_wildcard, &[]).is_err());
+        let err = SpectraPgConfig::load_with_env(Some("/nonexistent.toml"), &cli_wildcard, &[])
+            .unwrap_err();
+        let err_msg = err.to_string();
+        assert!(!err_msg.contains("super_secret_pw"));
+        assert!(err_msg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_debug_redacts_secrets() {
+        let pcfg = PoolConfig::from_postgres_url(
+            "postgresql://app:top_secret_db_pw@127.0.0.1:5432/mydb",
+            4,
+        )
+        .unwrap();
+        let pcfg_dbg = format!("{:?}", pcfg);
+        assert!(!pcfg_dbg.contains("top_secret_db_pw"));
+        assert!(pcfg_dbg.contains("[REDACTED]"));
+
+        let rcfg = RestConfig {
+            jwt_secret: "top_secret_jwt_key".to_string(),
+            ..Default::default()
+        };
+        let rcfg_dbg = format!("{:?}", rcfg);
+        assert!(!rcfg_dbg.contains("top_secret_jwt_key"));
+        assert!(rcfg_dbg.contains("[REDACTED]"));
     }
 }

@@ -10,12 +10,28 @@ use spectrapg_pool::TransactionPool;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RestConfig {
     pub db_schema: String,
     pub max_rows: usize,
     pub anon_role: String,
     pub jwt_secret: String,
+}
+
+impl std::fmt::Debug for RestConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let jwt_redacted = if self.jwt_secret.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("RestConfig")
+            .field("db_schema", &self.db_schema)
+            .field("max_rows", &self.max_rows)
+            .field("anon_role", &self.anon_role)
+            .field("jwt_secret", &jwt_redacted)
+            .finish()
+    }
 }
 
 impl Default for RestConfig {
