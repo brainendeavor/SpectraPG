@@ -3,6 +3,8 @@ name = "spectrapg-observe"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Off-hot-path PGv3 wire observability engine: N+1 burst detector, error parameter reconstructor, bloat inspector, and optional Spectra causal correlator"
 
 [dependencies]

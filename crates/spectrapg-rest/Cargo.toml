@@ -3,6 +3,8 @@ name = "spectrapg-rest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "PostgREST-compatible automated HTTP/JSON CRUD & RPC compiler directly atop spectrapg-pool and spectrapg-catalog"
 
 [dependencies]

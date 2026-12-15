@@ -24,19 +24,24 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system spectrapg \
+    && useradd --system --gid spectrapg --home-dir /etc/spectrapg --shell /usr/sbin/nologin spectrapg
 
 COPY --from=builder /usr/src/spectrapg/target/release/spectrapg /usr/local/bin/spectrapg
 
 WORKDIR /etc/spectrapg
 COPY spectra-pg.toml /etc/spectrapg/spectra-pg.toml
+RUN chown -R spectrapg:spectrapg /etc/spectrapg
 
-EXPOSE 6432 6433 6434
+USER spectrapg
+
+EXPOSE 6432 6433 3000
 
 ENV RUST_LOG=info
 
 HEALTHCHECK --interval=10s --timeout=3s --retries=3 \
-  CMD curl -f http://127.0.0.1:6433/api/v1/pools || exit 1
+  CMD curl -sf http://127.0.0.1:6433/healthz || exit 1
 
 ENTRYPOINT ["spectrapg"]
 CMD ["--config", "/etc/spectrapg/spectra-pg.toml"]

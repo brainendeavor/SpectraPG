@@ -3,6 +3,8 @@ name = "spectrapg-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "SpectraPG standalone PGv3 wire pooler, observability tap, and PostgREST server"
 default-run = "spectrapg"
 

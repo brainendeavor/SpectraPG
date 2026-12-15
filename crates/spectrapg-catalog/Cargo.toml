@@ -3,6 +3,8 @@ name = "spectrapg-catalog"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Live PostgreSQL pg_catalog introspection, OID type dictionary, and foreign-key relational graph"
 
 [dependencies]

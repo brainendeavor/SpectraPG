@@ -3,6 +3,8 @@ name = "spectrapg-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Zero-copy PostgreSQL v3.0 wire protocol framing, Extended Protocol rewriters, and parameter/DataRow decoders"
 
 [dependencies]

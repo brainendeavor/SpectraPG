@@ -15,3 +15,6 @@
 *~
 .idea/
 .vscode/
+
+# Exploratory design concepts (kept locally)
+assets/archive/
