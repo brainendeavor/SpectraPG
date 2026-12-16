@@ -855,6 +855,24 @@ fn parse_query_filter(query: Option<&str>) -> QueryFilter {
     f
 }
 
+/// Returns the advertised SpectraConsole capability list for this SpectraPG instance.
+fn spectrapg_capabilities(admin_cfg: &AdminSection) -> Vec<&'static str> {
+    let mut caps = vec![
+        "pools",
+        "diagnostics",
+        "queries",
+        "alerts",
+        "errors",
+        "explain",
+        "catalog",
+        "correlate",
+    ];
+    if admin_cfg.enable_sql_runner {
+        caps.push("sql_runner");
+    }
+    caps
+}
+
 /// Handles HTTP requests on the `:6433` Built-In Admin UI, Telemetry API, and Prometheus `/metrics` endpoint.
 pub async fn handle_admin_request(
     req: Request<hyper::body::Incoming>,
@@ -933,6 +951,8 @@ pub async fn handle_admin_request_with_config(
             let body = serde_json::to_vec(&json!({
                 "service": "spectrapg",
                 "version": env!("CARGO_PKG_VERSION"),
+                "api_prefix": "/api/v1",
+                "capabilities": spectrapg_capabilities(&admin_cfg),
                 "enable_ui": admin_cfg.enable_ui,
                 "enable_sql_runner": admin_cfg.enable_sql_runner,
                 "allow_write_queries": admin_cfg.allow_write_queries,
@@ -1418,6 +1438,8 @@ pub async fn handle_admin_request_routed_with_config(
             let body = serde_json::to_vec(&json!({
                 "service": "spectrapg",
                 "version": env!("CARGO_PKG_VERSION"),
+                "api_prefix": "/api/v1",
+                "capabilities": spectrapg_capabilities(&admin_cfg),
                 "enable_ui": admin_cfg.enable_ui,
                 "enable_sql_runner": admin_cfg.enable_sql_runner,
                 "allow_write_queries": admin_cfg.allow_write_queries,
@@ -2293,5 +2315,20 @@ url = "postgresql://postgres:postgres@127.0.0.1:5432/spectrapg"
             resolve_cors_origin(Some("https://evil.example"), &cfg.admin.cors_allowed_origins),
             None
         );
+    }
+
+    #[test]
+    fn test_spectrapg_capabilities_reflects_sql_runner_flag() {
+        let mut admin = AdminSection::default();
+        admin.enable_sql_runner = true;
+        let caps = spectrapg_capabilities(&admin);
+        assert!(caps.contains(&"pools"));
+        assert!(caps.contains(&"correlate"));
+        assert!(caps.contains(&"sql_runner"));
+
+        admin.enable_sql_runner = false;
+        let caps_no_runner = spectrapg_capabilities(&admin);
+        assert!(caps_no_runner.contains(&"pools"));
+        assert!(!caps_no_runner.contains(&"sql_runner"));
     }
 }
