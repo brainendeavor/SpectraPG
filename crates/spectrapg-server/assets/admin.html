@@ -284,10 +284,10 @@
 
     <div class="header-controls">
       <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;">
-        Database:
-        <select id="db-select" class="mono"></select>
+        Pool:
+        <select id="db-select" class="mono" title="Select isolated database pool"></select>
       </label>
-      <button class="btn" id="btn-token" style="display:none;" title="Set SPECTRA_PG_ADMIN_TOKEN for SQL Runner">Auth Token</button>
+      <button class="btn" id="btn-token" style="display:none;" title="Set SPECTRA_PG_ADMIN_TOKEN">Auth Token</button>
     </div>
   </header>
 
@@ -328,8 +328,9 @@
         <span id="buffer-status" class="mono" style="font-size:11px;color:var(--muted);"></span>
         <span style="width:1px;height:18px;background:var(--border);"></span>
 
-        <input type="text" id="f-search" class="search-input" placeholder="Search SQL, $params, hash, app, error, trace..." />
+        <input type="text" id="f-search" class="search-input" placeholder="Search SQL, $params, hash, app, user, error, trace..." />
         <select id="f-app" title="Filter by application_name"><option value="">All Apps</option></select>
+        <select id="f-user" title="Filter by PostgreSQL user"><option value="">All Users</option></select>
         <div class="pill-group" id="f-verbs">
           <button class="pill active" data-verb="">ALL</button>
           <button class="pill" data-verb="SELECT">SELECT</button>
@@ -543,7 +544,7 @@
       newWhilePaused: 0,
       pollMs: 1500,
       pollTimer: null,
-      filters: { q: '', app: '', verb: '', errors_only: false, slow_only: false, cache: '', min_ms: '', tx_id: null, statement_hash: '' },
+      filters: { q: '', app: '', user: '', verb: '', errors_only: false, slow_only: false, cache: '', min_ms: '', tx_id: null, statement_hash: '' },
       captureMode: 'all',
       defaultCaptureMode: 'all',
       captureRevertAtMs: null,
@@ -613,6 +614,7 @@
       searchDebounce = setTimeout(() => { state.filters.q = e.target.value; fetchFlow(true); renderActiveChips(); }, 180);
     });
     document.getElementById('f-app').addEventListener('change', (e) => { state.filters.app = e.target.value; fetchFlow(true); renderActiveChips(); });
+    document.getElementById('f-user').addEventListener('change', (e) => { state.filters.user = e.target.value; fetchFlow(true); renderActiveChips(); });
     document.getElementById('f-min-ms').addEventListener('input', (e) => {
       clearTimeout(searchDebounce);
       searchDebounce = setTimeout(() => { state.filters.min_ms = e.target.value; fetchFlow(true); renderActiveChips(); }, 200);
@@ -642,9 +644,10 @@
       fetchFlow(true); renderActiveChips();
     });
     document.getElementById('btn-clear-filters').addEventListener('click', () => {
-      state.filters = { q: '', app: '', verb: '', errors_only: false, slow_only: false, cache: '', min_ms: '', tx_id: null, statement_hash: '' };
+      state.filters = { q: '', app: '', user: '', verb: '', errors_only: false, slow_only: false, cache: '', min_ms: '', tx_id: null, statement_hash: '' };
       document.getElementById('f-search').value = '';
       document.getElementById('f-app').value = '';
+      document.getElementById('f-user').value = '';
       document.getElementById('f-min-ms').value = '';
       document.querySelectorAll('#f-verbs .pill').forEach(x => x.classList.toggle('active', x.dataset.verb === ''));
       document.getElementById('f-err').classList.remove('active-err');
@@ -664,7 +667,7 @@
         chips.push(`<span class="badge badge-info">hash:${esc(state.filters.statement_hash.slice(0,16))} <span style="cursor:pointer" onclick="clearChip('statement_hash')">×</span></span>`);
       }
       wrap.innerHTML = chips.join('');
-      const hasAny = !!(state.filters.q || state.filters.app || state.filters.verb || state.filters.errors_only || state.filters.slow_only || state.filters.cache || state.filters.min_ms || state.filters.tx_id !== null || state.filters.statement_hash);
+      const hasAny = !!(state.filters.q || state.filters.app || state.filters.user || state.filters.verb || state.filters.errors_only || state.filters.slow_only || state.filters.cache || state.filters.min_ms || state.filters.tx_id !== null || state.filters.statement_hash);
       document.getElementById('btn-clear-filters').style.display = hasAny ? 'inline-flex' : 'none';
     }
     window.clearChip = function(field) {
@@ -836,6 +839,7 @@
       params.set('limit', '250');
       if (state.filters.q) params.set('q', state.filters.q);
       if (state.filters.app) params.set('app', state.filters.app);
+      if (state.filters.user) params.set('user', state.filters.user);
       if (state.filters.verb) params.set('verb', state.filters.verb);
       if (state.filters.errors_only) params.set('errors_only', 'true');
       if (state.filters.slow_only) params.set('slow_only', 'true');
@@ -883,6 +887,15 @@
           appSel.innerHTML = `<option value="">All Apps</option>` + apps.map(a => `<option value="${esc(a)}" ${a === curApp ? 'selected' : ''}>${esc(a)}</option>`).join('');
         }
 
+        // Update PG user dropdown options
+        const userSel = document.getElementById('f-user');
+        const users = page.distinct_users || [];
+        const curUser = state.filters.user;
+        const desiredUserOpts = [''].concat(users);
+        if (userSel && (userSel.options.length !== desiredUserOpts.length || Array.from(userSel.options).some((o, i) => o.value !== desiredUserOpts[i]))) {
+          userSel.innerHTML = `<option value="">All Users</option>` + users.map(u => `<option value="${esc(u)}" ${u === curUser ? 'selected' : ''}>${esc(u)}</option>`).join('');
+        }
+
         if (state.paused && !forceRender) {
           const latest = Number(page.latest_id) || 0;
           if (latest > state.pausedAtLatestId) {
@@ -900,13 +913,15 @@
     }
 
     function renderKpis(pools, diag) {
+      const poolList = Array.isArray(pools.pools) ? pools.pools : [pools];
+      const activePool = poolList.find(p => p.database === state.selectedDb) || pools;
       const totalQ = Number(diag.total_queries) || 0;
       const hits = Number(diag.statement_cache_hits) || 0;
       const hitPct = totalQ > 0 ? ((hits / totalQ) * 100).toFixed(1) + '%' : '0%';
       const errs = Number(diag.total_errors) || 0;
       const n1 = (diag.n_plus_one_alerts || []).length;
       document.getElementById('kpi-strip').innerHTML = `
-        <div class="kpi"><div class="kpi-label">Active / Idle Backends</div><div class="kpi-val" style="color:var(--accent)">${Number(pools.active_backends)||0} / ${Number(pools.idle_backends)||0}</div></div>
+        <div class="kpi"><div class="kpi-label">Active / Idle Backends (${esc(state.selectedDb||'-')})</div><div class="kpi-val" style="color:var(--accent)">${Number(activePool.active_backends)||0} / ${Number(activePool.idle_backends)||0}</div></div>
         <div class="kpi"><div class="kpi-label">Queries (${esc(state.selectedDb||'-')})</div><div class="kpi-val">${totalQ.toLocaleString()}</div></div>
         <div class="kpi"><div class="kpi-label">Stmt Cache Hit Rate</div><div class="kpi-val" style="color:var(--ok)">${hitPct}</div></div>
         <div class="kpi"><div class="kpi-label">Errors</div><div class="kpi-val" style="color:${errs>0?'var(--err)':'var(--muted)'}">${errs}</div></div>
@@ -1512,6 +1527,19 @@
     };
 
     // ---------- Pools Tab ----------
+    window.viewPoolQueries = function(dbName) {
+      if (!dbName) return;
+      state.selectedDb = dbName;
+      const sel = document.getElementById('db-select');
+      if (sel) sel.value = dbName;
+      state.catalog = null;
+      state.selectedQueryId = null;
+      document.getElementById('inspector').classList.remove('open');
+      switchTab('flow');
+      fetchPoolsAndDiag();
+      fetchFlow(true);
+    };
+
     function renderPools() {
       const pools = state.pools || {};
       const list = Array.isArray(pools.pools) ? pools.pools : [pools];
@@ -1519,7 +1547,7 @@
         <div class="panel">
           <h3><span>Isolated Database Pools</span><span class="badge badge-ok">${list.length} configured</span></h3>
           <table>
-            <thead><tr><th>Database</th><th>Mode</th><th>Backends (Active / Idle / Max)</th><th>Utilization</th><th>Clients (Active / Wait)</th><th>Queries</th><th>Cache Hits</th><th>Status</th></tr></thead>
+            <thead><tr><th>Database</th><th>Mode</th><th>Backends (Active / Idle / Max)</th><th>Utilization</th><th>Clients (Active / Wait)</th><th>Queries</th><th>Cache Hits</th><th>Status</th><th>Actions</th></tr></thead>
             <tbody>
               ${list.map(p => {
                 const act = Number(p.active_backends)||0, max = Math.max(1, Number(p.max_pool_size)||1);
@@ -1534,6 +1562,7 @@
                   <td class="mono">${(Number(p.total_queries)||0).toLocaleString()}</td>
                   <td class="mono">${(Number(p.total_statement_cache_hits)||0).toLocaleString()}</td>
                   <td>${p.paused ? '<span class="badge badge-warn">PAUSED</span>' : '<span class="badge badge-ok">ACTIVE</span>'}</td>
+                  <td><button class="btn btn-xs btn-primary" onclick="viewPoolQueries('${esc(p.database)}')">View Queries</button></td>
                 </tr>`;
               }).join('')}
             </tbody>

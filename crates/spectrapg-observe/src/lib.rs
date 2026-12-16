@@ -439,6 +439,7 @@ pub struct DiagnosticsSummary {
 pub struct QueryFilter {
     pub q: Option<String>,
     pub app: Option<String>,
+    pub user: Option<String>,
     pub verb: Option<String>,
     pub min_duration_us: Option<u64>,
     pub errors_only: bool,
@@ -458,6 +459,7 @@ impl Default for QueryFilter {
         Self {
             q: None,
             app: None,
+            user: None,
             verb: None,
             min_duration_us: None,
             errors_only: false,
@@ -491,6 +493,7 @@ pub struct QueryStreamPage {
     pub matched_count: usize,
     pub latest_id: u64,
     pub distinct_apps: Vec<String>,
+    pub distinct_users: Vec<String>,
     pub slow_query_ms: u64,
 }
 
@@ -1239,14 +1242,20 @@ impl ObservabilityEngine {
         let latest_id = st.queries.back().map(|q| q.id).unwrap_or(0);
 
         let mut app_set = std::collections::BTreeSet::new();
+        let mut user_set = std::collections::BTreeSet::new();
         for q in &st.queries {
-            if !q.application_name.is_empty()
-                && (!filter.exclude_admin || q.application_name != "spectrapg-admin-runner")
-            {
+            if filter.exclude_admin && q.application_name == "spectrapg-admin-runner" {
+                continue;
+            }
+            if !q.application_name.is_empty() {
                 app_set.insert(q.application_name.clone());
+            }
+            if !q.user.is_empty() {
+                user_set.insert(q.user.clone());
             }
         }
         let distinct_apps: Vec<String> = app_set.into_iter().collect();
+        let distinct_users: Vec<String> = user_set.into_iter().collect();
 
         let search_needle = filter
             .q
@@ -1262,6 +1271,11 @@ impl ObservabilityEngine {
             .map(|s| s.to_ascii_uppercase());
         let app_filter = filter
             .app
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let user_filter = filter
+            .user
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -1291,6 +1305,11 @@ impl ObservabilityEngine {
             }
             if let Some(app) = app_filter {
                 if q.application_name != app {
+                    continue;
+                }
+            }
+            if let Some(user) = user_filter {
+                if q.user != user {
                     continue;
                 }
             }
@@ -1344,6 +1363,7 @@ impl ObservabilityEngine {
                     .unwrap_or(false);
                 let matches_hash = q.statement_hash.to_ascii_lowercase().contains(needle);
                 let matches_app = q.application_name.to_ascii_lowercase().contains(needle);
+                let matches_user = q.user.to_ascii_lowercase().contains(needle);
                 let matches_err = q
                     .error
                     .as_ref()
@@ -1369,6 +1389,7 @@ impl ObservabilityEngine {
                     || matches_recon
                     || matches_hash
                     || matches_app
+                    || matches_user
                     || matches_err
                     || matches_corr
                     || matches_params)
@@ -1407,6 +1428,7 @@ impl ObservabilityEngine {
             matched_count,
             latest_id,
             distinct_apps,
+            distinct_users,
             slow_query_ms: self.config.slow_query_ms,
         }
     }
@@ -2297,5 +2319,29 @@ mod tests {
         engine.record_wire_event(ev);
         assert_eq!(engine.query_stream(&QueryFilter::default()).total_buffered, 0);
         assert_eq!(engine.diagnostics_summary(0).total_queries, 1);
+    }
+
+    #[test]
+    fn test_query_stream_user_filter_and_distinct_users() {
+        let engine = ObservabilityEngine::new(ObserveConfig::default());
+
+        let mut q1 = base_event(1, None, "H_U1", "SELECT * FROM orders");
+        q1.user = "app_rw".to_string();
+        engine.record_wire_event(q1);
+
+        let mut q2 = base_event(2, None, "H_U2", "SELECT * FROM reports");
+        q2.user = "analytics_ro".to_string();
+        engine.record_wire_event(q2);
+
+        let all = engine.query_stream(&QueryFilter::default());
+        assert_eq!(all.distinct_users, vec!["analytics_ro", "app_rw"]);
+        assert_eq!(all.matched_count, 2);
+
+        let filtered = engine.query_stream(&QueryFilter {
+            user: Some("analytics_ro".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(filtered.matched_count, 1);
+        assert_eq!(filtered.items[0].statement_hash, "H_U2");
     }
 }

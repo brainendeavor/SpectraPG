@@ -773,6 +773,7 @@ fn parse_query_filter(query: Option<&str>) -> QueryFilter {
         match raw_k {
             "q" => f.q = Some(v),
             "app" => f.app = Some(v),
+            "user" => f.user = Some(v),
             "verb" => f.verb = Some(v),
             "min_ms" => {
                 if let Ok(ms) = v.parse::<f64>() {
@@ -2007,10 +2008,11 @@ url = "postgresql://postgres:postgres@127.0.0.1:5432/spectrapg"
         assert_eq!(ui_enabled.status(), StatusCode::OK);
 
         let filter = parse_query_filter(Some(
-            "db=shop&q=alice%40example.com&app=web+api&verb=SELECT&min_ms=12.5&errors_only=true&cache=miss&tx_id=42&limit=50",
+            "db=shop&q=alice%40example.com&app=web+api&user=app_rw&verb=SELECT&min_ms=12.5&errors_only=true&cache=miss&tx_id=42&limit=50",
         ));
         assert_eq!(filter.q.as_deref(), Some("alice@example.com"));
         assert_eq!(filter.app.as_deref(), Some("web api"));
+        assert_eq!(filter.user.as_deref(), Some("app_rw"));
         assert_eq!(filter.verb.as_deref(), Some("SELECT"));
         assert_eq!(filter.min_duration_us, Some(12_500));
         assert!(filter.errors_only);
