@@ -74,17 +74,19 @@ fn current_unix_ms() -> u64 {
 }
 
 /// Controls how bind parameters and SQL string literals are stored and exposed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParamCaptureMode {
-    /// Do not store bind parameters and redact inline SQL string literals.
-    None,
-    /// Default (Zero-PII): replace bind parameter values with typed `[REDACTED:<type>]` markers
-    /// and redact inline SQL string literals.
+    /// Do not store bind parameters and mask all inline SQL string literals.
+    None = 0,
+    /// Strict compliance: replace all bind parameters with `[REDACTED:<type>]` and mask all SQL string literals.
+    Redacted = 1,
+    /// Default (DX + safety): keep non-sensitive scalars (`int`, `bool`, `uuid`, `timestamp`, short literals)
+    /// visible while automatically masking sensitive columns, emails, JWTs/keys, JSONB, bytea, and long strings.
     #[default]
-    Redacted,
-    /// Explicit opt-in for local debugging: store truncated raw parameter values and reconstructed SQL.
-    Raw,
+    Safe = 2,
+    /// Full parameter capture (truncated to `max_param_bytes`) and runnable `reconstructed_sql`.
+    Raw = 3,
 }
 
 impl ParamCaptureMode {
@@ -92,10 +94,34 @@ impl ParamCaptureMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "none" | "off" => Some(Self::None),
             "redacted" | "redact" | "masked" => Some(Self::Redacted),
+            "safe" | "smart" => Some(Self::Safe),
             "raw" | "full" => Some(Self::Raw),
             _ => None,
         }
     }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Redacted => 1,
+            Self::Safe => 2,
+            Self::Raw => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::None,
+            1 => Self::Redacted,
+            2 => Self::Safe,
+            3 => Self::Raw,
+            _ => Self::Safe,
+        }
+    }
+}
+
+fn default_max_param_capture_mode() -> ParamCaptureMode {
+    ParamCaptureMode::Raw
 }
 
 fn default_ring_buffer_capacity() -> usize {
@@ -168,6 +194,8 @@ pub struct ObserveConfig {
     pub sample_rate: f64,
     #[serde(default)]
     pub param_capture_mode: ParamCaptureMode,
+    #[serde(default = "default_max_param_capture_mode")]
+    pub max_param_capture_mode: ParamCaptureMode,
     #[serde(default = "default_ignore_sql_prefixes")]
     pub ignore_sql_prefixes: Vec<String>,
     #[serde(default = "default_n_plus_one_threshold")]
@@ -198,7 +226,8 @@ impl Default for ObserveConfig {
             max_burst_trackers: default_max_burst_trackers(),
             capture_mode: QueryCaptureMode::All,
             sample_rate: default_sample_rate(),
-            param_capture_mode: ParamCaptureMode::Redacted,
+            param_capture_mode: ParamCaptureMode::Safe,
+            max_param_capture_mode: ParamCaptureMode::Raw,
             ignore_sql_prefixes: default_ignore_sql_prefixes(),
             n_plus_one_threshold: default_n_plus_one_threshold(),
             burst_window_ms: default_burst_window_ms(),
@@ -426,6 +455,10 @@ pub struct DiagnosticsSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture_mode_revert_at_ms: Option<u64>,
     pub param_capture_mode: ParamCaptureMode,
+    pub default_param_capture_mode: ParamCaptureMode,
+    pub max_param_capture_mode: ParamCaptureMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub param_capture_mode_revert_at_ms: Option<u64>,
     pub n_plus_one_alerts: Vec<NPlusOneAlert>,
     pub idle_in_tx_alerts: Vec<IdleInTxAlert>,
     pub bloat_alerts: Vec<BloatAlert>,
@@ -490,6 +523,10 @@ pub struct QueryStreamPage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture_mode_revert_at_ms: Option<u64>,
     pub param_capture_mode: ParamCaptureMode,
+    pub default_param_capture_mode: ParamCaptureMode,
+    pub max_param_capture_mode: ParamCaptureMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub param_capture_mode_revert_at_ms: Option<u64>,
     pub matched_count: usize,
     pub latest_id: u64,
     pub distinct_apps: Vec<String>,
@@ -504,6 +541,10 @@ pub struct ObservabilityEngine {
     default_capture_mode: QueryCaptureMode,
     capture_mode: Arc<AtomicU8>,
     capture_mode_revert_at_ms: Arc<AtomicU64>,
+    default_param_capture_mode: ParamCaptureMode,
+    max_param_capture_mode: ParamCaptureMode,
+    param_capture_mode: Arc<AtomicU8>,
+    param_capture_mode_revert_at_ms: Arc<AtomicU64>,
     next_id: Arc<AtomicU64>,
     total_queries: Arc<AtomicU64>,
     total_errors: Arc<AtomicU64>,
@@ -529,6 +570,18 @@ impl ObservabilityEngine {
     fn build(config: ObserveConfig, db_name: Option<&str>, multi_db: bool) -> Self {
         let cap = config.ring_buffer_capacity.max(1);
         let default_mode = config.capture_mode;
+        let max_param_mode = config.max_param_capture_mode;
+        let default_param_mode = if config.param_capture_mode > max_param_mode {
+            log::warn!(
+                "observability.param_capture_mode ({:?}) exceeds max_param_capture_mode ({:?}); clamping to {:?}",
+                config.param_capture_mode,
+                max_param_mode,
+                max_param_mode
+            );
+            max_param_mode
+        } else {
+            config.param_capture_mode
+        };
         let log_sink = QueryLogSink::from_config(&config.log_sink, db_name, multi_db)
             .map(|s| Arc::new(Mutex::new(s)));
         Self {
@@ -536,6 +589,10 @@ impl ObservabilityEngine {
             default_capture_mode: default_mode,
             capture_mode: Arc::new(AtomicU8::new(default_mode.to_u8())),
             capture_mode_revert_at_ms: Arc::new(AtomicU64::new(0)),
+            default_param_capture_mode: default_param_mode,
+            max_param_capture_mode: max_param_mode,
+            param_capture_mode: Arc::new(AtomicU8::new(default_param_mode.to_u8())),
+            param_capture_mode_revert_at_ms: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(1)),
             total_queries: Arc::new(AtomicU64::new(0)),
             total_errors: Arc::new(AtomicU64::new(0)),
@@ -631,6 +688,87 @@ impl ObservabilityEngine {
         (prev, revert_at)
     }
 
+    /// Returns the startup default `ParamCaptureMode` configured for this database.
+    pub fn default_param_capture_mode(&self) -> ParamCaptureMode {
+        self.default_param_capture_mode
+    }
+
+    /// Returns the boot-time security ceiling (`max_param_capture_mode`) for runtime toggling.
+    pub fn max_param_capture_mode(&self) -> ParamCaptureMode {
+        self.max_param_capture_mode
+    }
+
+    /// Lock-free read of the active `ParamCaptureMode`, atomically auto-reverting to
+    /// `default_param_capture_mode` if an optional auto-revert deadline has expired.
+    pub fn param_capture_mode(&self) -> ParamCaptureMode {
+        self.param_capture_mode_at(current_unix_ms())
+    }
+
+    pub(crate) fn param_capture_mode_at(&self, now_ms: u64) -> ParamCaptureMode {
+        let revert_at = self.param_capture_mode_revert_at_ms.load(Ordering::Relaxed);
+        if revert_at != 0 && now_ms >= revert_at {
+            if self
+                .param_capture_mode_revert_at_ms
+                .compare_exchange(revert_at, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                let prev = ParamCaptureMode::from_u8(
+                    self.param_capture_mode
+                        .swap(self.default_param_capture_mode.to_u8(), Ordering::AcqRel),
+                );
+                if prev != self.default_param_capture_mode {
+                    log::info!(
+                        "Auto-reverted observability.param_capture_mode from {:?} back to {:?}",
+                        prev,
+                        self.default_param_capture_mode
+                    );
+                }
+            }
+        }
+        ParamCaptureMode::from_u8(self.param_capture_mode.load(Ordering::Relaxed))
+    }
+
+    /// Returns the active auto-revert Unix timestamp in milliseconds for `param_capture_mode`, if any.
+    pub fn param_capture_mode_revert_at_ms(&self) -> Option<u64> {
+        let _ = self.param_capture_mode();
+        let ts = self.param_capture_mode_revert_at_ms.load(Ordering::Relaxed);
+        if ts == 0 { None } else { Some(ts) }
+    }
+
+    /// Dynamically updates `param_capture_mode` for this database, enforcing the boot-time
+    /// `max_param_capture_mode` ceiling and optional auto-revert duration in seconds.
+    pub fn set_param_capture_mode(
+        &self,
+        mode: ParamCaptureMode,
+        duration_secs: Option<u64>,
+    ) -> Result<(ParamCaptureMode, Option<u64>), &'static str> {
+        self.set_param_capture_mode_at(mode, duration_secs, current_unix_ms())
+    }
+
+    pub(crate) fn set_param_capture_mode_at(
+        &self,
+        mode: ParamCaptureMode,
+        duration_secs: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(ParamCaptureMode, Option<u64>), &'static str> {
+        if mode > self.max_param_capture_mode {
+            return Err("Requested param_capture_mode exceeds configured observability.max_param_capture_mode ceiling");
+        }
+        let prev = self.param_capture_mode_at(now_ms);
+        let revert_at = match duration_secs {
+            Some(secs) if secs > 0 && mode != self.default_param_capture_mode => {
+                let clamped = secs.clamp(1, 86_400);
+                Some(now_ms.saturating_add(clamped.saturating_mul(1000)))
+            }
+            _ => None,
+        };
+        self.param_capture_mode
+            .store(mode.to_u8(), Ordering::Release);
+        self.param_capture_mode_revert_at_ms
+            .store(revert_at.unwrap_or(0), Ordering::Release);
+        Ok((prev, revert_at))
+    }
+
     /// Clears all buffered queries from this database's in-memory ring buffer.
     pub fn clear_queries(&self) -> usize {
         let mut st = self.state.write();
@@ -715,8 +853,9 @@ impl ObservabilityEngine {
 
         let is_slow = ev.duration_us >= self.config.slow_query_ms * 1000;
         let has_error = ev.error.is_some();
-        let params_redacted = self.config.param_capture_mode != ParamCaptureMode::Raw;
         let active_capture_mode = self.capture_mode();
+        let active_param_mode = self.param_capture_mode();
+        let params_redacted = active_param_mode != ParamCaptureMode::Raw;
 
         // Fast short-circuit when capture_mode == Off (counters still updated above)
         if active_capture_mode == QueryCaptureMode::Off {
@@ -749,24 +888,36 @@ impl ObservabilityEngine {
             decode_bind_params(&ev.param_formats, &ev.raw_params, &ev.param_oids);
 
         let max_sql = self.config.max_sql_bytes.max(128);
-        let safe_sql = if params_redacted {
-            truncate_utf8(&redact_sql_literals(&ev.sql), max_sql)
-        } else {
-            truncate_utf8(&ev.sql, max_sql)
+        let safe_sql = match active_param_mode {
+            ParamCaptureMode::None | ParamCaptureMode::Redacted => {
+                truncate_utf8(&redact_sql_literals(&ev.sql), max_sql)
+            }
+            ParamCaptureMode::Safe => truncate_utf8(&redact_sql_literals_safe(&ev.sql), max_sql),
+            ParamCaptureMode::Raw => truncate_utf8(&ev.sql, max_sql),
         };
-        let stored_params = sanitize_params(
+        let (stored_params, any_param_masked) = sanitize_params(
+            &ev.sql,
             &raw_decoded_params,
-            self.config.param_capture_mode,
+            active_param_mode,
             self.config.max_params_per_query,
             self.config.max_param_bytes.max(16),
         );
-        let reconstructed_sql = if !params_redacted && (has_error || is_slow) {
+        let allow_reconstruct = matches!(
+            active_param_mode,
+            ParamCaptureMode::Safe | ParamCaptureMode::Raw
+        );
+        let reconstructed_sql = if allow_reconstruct && (has_error || is_slow) {
             Some(truncate_utf8(
                 &reconstruct_sql_with_params(&safe_sql, &stored_params),
                 max_sql,
             ))
         } else {
             None
+        };
+        let effective_redacted = match active_param_mode {
+            ParamCaptureMode::None | ParamCaptureMode::Redacted => true,
+            ParamCaptureMode::Safe => any_param_masked || safe_sql.contains("[REDACTED"),
+            ParamCaptureMode::Raw => false,
         };
 
         let mut st = self.state.write();
@@ -776,7 +927,7 @@ impl ObservabilityEngine {
 
         // 3. Standalone Error Snapshot Reconstruction (respecting redaction & truncation)
         if let Some(ref wire_err) = ev.error {
-            let full_sql = if params_redacted {
+            let full_sql = if !allow_reconstruct {
                 safe_sql.clone()
             } else {
                 reconstructed_sql.clone().unwrap_or_else(|| {
@@ -859,7 +1010,7 @@ impl ObservabilityEngine {
                     &correlation,
                 );
                 if is_slow {
-                    let full_select = if params_redacted {
+                    let full_select = if !allow_reconstruct {
                         safe_sql.clone()
                     } else {
                         reconstructed_sql.clone().unwrap_or_else(|| {
@@ -927,7 +1078,7 @@ impl ObservabilityEngine {
             cache_hit: ev.cache_hit,
             error: ev.error,
             correlation,
-            params_redacted,
+            params_redacted: effective_redacted,
         };
 
         if should_buffer {
@@ -1213,6 +1364,8 @@ impl ObservabilityEngine {
             .collect();
         let active_mode = self.capture_mode();
         let revert_at_ms = self.capture_mode_revert_at_ms();
+        let active_param_mode = self.param_capture_mode();
+        let param_revert_at_ms = self.param_capture_mode_revert_at_ms();
         DiagnosticsSummary {
             total_queries: self.total_queries.load(Ordering::Relaxed),
             total_errors: self.total_errors.load(Ordering::Relaxed),
@@ -1223,7 +1376,10 @@ impl ObservabilityEngine {
             capture_mode: active_mode,
             default_capture_mode: self.default_capture_mode,
             capture_mode_revert_at_ms: revert_at_ms,
-            param_capture_mode: self.config.param_capture_mode,
+            param_capture_mode: active_param_mode,
+            default_param_capture_mode: self.default_param_capture_mode,
+            max_param_capture_mode: self.max_param_capture_mode,
+            param_capture_mode_revert_at_ms: param_revert_at_ms,
             n_plus_one_alerts: st.n_plus_one_alerts.iter().cloned().collect(),
             idle_in_tx_alerts: st.idle_in_tx_alerts.iter().cloned().collect(),
             bloat_alerts: st.bloat_alerts.iter().cloned().collect(),
@@ -1414,6 +1570,8 @@ impl ObservabilityEngine {
 
         let active_mode = self.capture_mode();
         let revert_at_ms = self.capture_mode_revert_at_ms();
+        let active_param_mode = self.param_capture_mode();
+        let param_revert_at_ms = self.param_capture_mode_revert_at_ms();
         QueryStreamPage {
             items,
             total_buffered,
@@ -1424,7 +1582,10 @@ impl ObservabilityEngine {
             capture_mode: active_mode,
             default_capture_mode: self.default_capture_mode,
             capture_mode_revert_at_ms: revert_at_ms,
-            param_capture_mode: self.config.param_capture_mode,
+            param_capture_mode: active_param_mode,
+            default_param_capture_mode: self.default_param_capture_mode,
+            max_param_capture_mode: self.max_param_capture_mode,
+            param_capture_mode_revert_at_ms: param_revert_at_ms,
             matched_count,
             latest_id,
             distinct_apps,
@@ -1451,7 +1612,7 @@ impl ObservabilityEngine {
              # HELP spectrapg_query_errors_total Total PostgreSQL ErrorResponse frames observed\n\
              # TYPE spectrapg_query_errors_total counter\n\
              spectrapg_query_errors_total {}\n\
-             # HELP spectrapg_statement_cache_hits_total Global prepared statement cache hits (SPECTRA_P_*)\n\
+             # HELP spectrapg_statement_cache_hits_total Global prepared statement cache hits (SPECTRA_*)\n\
              # TYPE spectrapg_statement_cache_hits_total counter\n\
              spectrapg_statement_cache_hits_total {}\n\
              # HELP spectrapg_n_plus_one_alerts_total Detected N+1 query bursts\n\
@@ -1583,7 +1744,7 @@ impl ObserveRegistry {
              # HELP spectrapg_query_errors_total Total PostgreSQL ErrorResponse frames observed\n\
              # TYPE spectrapg_query_errors_total counter\n\
              spectrapg_query_errors_total {}\n\
-             # HELP spectrapg_statement_cache_hits_total Global prepared statement cache hits (SPECTRA_P_*)\n\
+             # HELP spectrapg_statement_cache_hits_total Global prepared statement cache hits (SPECTRA_*)\n\
              # TYPE spectrapg_statement_cache_hits_total counter\n\
              spectrapg_statement_cache_hits_total {}\n\
              # HELP spectrapg_n_plus_one_alerts_total Detected N+1 query bursts\n\
@@ -1802,51 +1963,248 @@ pub fn redact_sql_literals(sql: &str) -> String {
     out
 }
 
+const SENSITIVE_SQL_KEYWORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "auth",
+    "bearer",
+    "jwt",
+    "session",
+    "cookie",
+    "credential",
+    "private_key",
+    "ssn",
+    "credit_card",
+    "card_number",
+    "cvv",
+    "salt",
+    "hash",
+];
+
+fn contains_sensitive_keyword(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    SENSITIVE_SQL_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn is_sensitive_text_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.len() > 64 {
+        return true;
+    }
+    // Email-like pattern: local@domain.tld
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        if !local.is_empty() && domain.contains('.') && !trimmed.contains(' ') {
+            return true;
+        }
+    }
+    // JWT pattern: eyJ<base64>.<base64>.<base64>
+    if trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 {
+        return true;
+    }
+    // Common secret/token prefixes
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("bearer ")
+        || lower.starts_with("basic ")
+        || trimmed.starts_with("sk_")
+        || trimmed.starts_with("pk_")
+        || trimmed.starts_with("ghp_")
+        || trimmed.starts_with("gho_")
+        || trimmed.starts_with("xoxb-")
+        || trimmed.starts_with("AKIA")
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns only the immediate SQL predicate/assignment context preceding `pos`
+/// (stopping at clause/list separators like `,`, `;`, `(`, `)`, `AND`, `OR`, `WHERE`, `SET`)
+/// so a sensitive column in one clause does not falsely taint a neighboring clause.
+fn immediate_sql_lhs(sql: &str, pos: usize) -> &str {
+    let mut start = pos.saturating_sub(64);
+    while start > 0 && !sql.is_char_boundary(start) {
+        start -= 1;
+    }
+    let window = &sql[start..pos];
+    let lower = window.to_ascii_lowercase();
+    let mut cut = 0usize;
+    for sep in [",", ";", "(", ")"] {
+        if let Some(idx) = window.rfind(sep) {
+            cut = cut.max(idx + sep.len());
+        }
+    }
+    for kw in [" and ", " or ", " where ", " set "] {
+        if let Some(idx) = lower.rfind(kw) {
+            cut = cut.max(idx + kw.len());
+        }
+    }
+    &window[cut..]
+}
+
+/// Checks if a `$N` placeholder (1-based) appears near a sensitive SQL column/identifier.
+fn is_param_index_sensitive_in_sql(sql: &str, one_based_idx: usize) -> bool {
+    let needle = format!("${}", one_based_idx);
+    let mut search_from = 0;
+    while let Some(pos) = sql[search_from..].find(&needle) {
+        let abs = search_from + pos;
+        let after_idx = abs + needle.len();
+        // Ensure `$1` doesn't match `$10`
+        let next_is_digit = sql
+            .as_bytes()
+            .get(after_idx)
+            .map(|b| b.is_ascii_digit())
+            .unwrap_or(false);
+        if !next_is_digit {
+            if contains_sensitive_keyword(immediate_sql_lhs(sql, abs)) {
+                return true;
+            }
+        }
+        search_from = after_idx;
+        if search_from >= sql.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Smart literal redaction for `ParamCaptureMode::Safe`: keeps short, non-sensitive literals
+/// (e.g. `'active'`, `'pending'`) visible while masking sensitive columns, emails, JWTs,
+/// API keys, and strings longer than 64 bytes.
+pub fn redact_sql_literals_safe(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            let lit_start = i;
+            i += 1;
+            let content_start = i;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            let content_end = i.min(bytes.len());
+            let content = &sql[content_start..content_end];
+            if i < bytes.len() && bytes[i] == b'\'' {
+                i += 1;
+            }
+            let sensitive_ctx = contains_sensitive_keyword(immediate_sql_lhs(sql, lit_start));
+            if sensitive_ctx || is_sensitive_text_value(content) {
+                out.push_str("'[REDACTED]'");
+            } else {
+                out.push_str(&sql[lit_start..i]);
+            }
+        } else {
+            let ch = sql[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn sanitize_params(
+    sql: &str,
     decoded: &[DecodedValue],
     mode: ParamCaptureMode,
     max_params: usize,
     max_param_bytes: usize,
-) -> Vec<DecodedValue> {
+) -> (Vec<DecodedValue>, bool) {
     match mode {
-        ParamCaptureMode::None => Vec::new(),
-        ParamCaptureMode::Redacted => decoded
-            .iter()
-            .take(max_params)
-            .map(|p| {
-                let kind = match p {
-                    DecodedValue::Null => "null",
-                    DecodedValue::Bool(_) => "bool",
-                    DecodedValue::Int(_) => "int",
-                    DecodedValue::Float(_) => "float",
-                    DecodedValue::Text(_) => "text",
-                    DecodedValue::Uuid(_) => "uuid",
-                    DecodedValue::Timestamp(_) => "timestamp",
-                    DecodedValue::Json(_) => "json",
-                    DecodedValue::BytesHex(_) => "bytes",
-                };
-                DecodedValue::Text(format!("[REDACTED:{}]", kind))
-            })
-            .collect(),
-        ParamCaptureMode::Raw => decoded
-            .iter()
-            .take(max_params)
-            .map(|p| match p {
-                DecodedValue::Text(s) => DecodedValue::Text(truncate_utf8(s, max_param_bytes)),
-                DecodedValue::BytesHex(h) => {
-                    DecodedValue::BytesHex(truncate_utf8(h, max_param_bytes))
-                }
-                DecodedValue::Json(v) => {
-                    let s = v.to_string();
-                    if s.len() > max_param_bytes {
-                        DecodedValue::Text(truncate_utf8(&s, max_param_bytes))
-                    } else {
-                        DecodedValue::Json(v.clone())
+        ParamCaptureMode::None => (Vec::new(), !decoded.is_empty()),
+        ParamCaptureMode::Redacted => (
+            decoded
+                .iter()
+                .take(max_params)
+                .map(|p| {
+                    let kind = match p {
+                        DecodedValue::Null => "null",
+                        DecodedValue::Bool(_) => "bool",
+                        DecodedValue::Int(_) => "int",
+                        DecodedValue::Float(_) => "float",
+                        DecodedValue::Text(_) => "text",
+                        DecodedValue::Uuid(_) => "uuid",
+                        DecodedValue::Timestamp(_) => "timestamp",
+                        DecodedValue::Json(_) => "json",
+                        DecodedValue::BytesHex(_) => "bytes",
+                    };
+                    DecodedValue::Text(format!("[REDACTED:{}]", kind))
+                })
+                .collect(),
+            !decoded.is_empty(),
+        ),
+        ParamCaptureMode::Safe => {
+            let mut any_masked = false;
+            let params = decoded
+                .iter()
+                .take(max_params)
+                .enumerate()
+                .map(|(idx, p)| {
+                    if is_param_index_sensitive_in_sql(sql, idx + 1) {
+                        any_masked = true;
+                        return DecodedValue::Text("[REDACTED:sensitive]".to_string());
                     }
-                }
-                other => other.clone(),
-            })
-            .collect(),
+                    match p {
+                        DecodedValue::Null
+                        | DecodedValue::Bool(_)
+                        | DecodedValue::Int(_)
+                        | DecodedValue::Float(_)
+                        | DecodedValue::Uuid(_)
+                        | DecodedValue::Timestamp(_) => p.clone(),
+                        DecodedValue::Text(s) => {
+                            if is_sensitive_text_value(s) {
+                                any_masked = true;
+                                DecodedValue::Text("[REDACTED:text]".to_string())
+                            } else {
+                                DecodedValue::Text(truncate_utf8(s, max_param_bytes))
+                            }
+                        }
+                        DecodedValue::Json(_) => {
+                            any_masked = true;
+                            DecodedValue::Text("[REDACTED:json]".to_string())
+                        }
+                        DecodedValue::BytesHex(_) => {
+                            any_masked = true;
+                            DecodedValue::Text("[REDACTED:bytes]".to_string())
+                        }
+                    }
+                })
+                .collect();
+            (params, any_masked)
+        }
+        ParamCaptureMode::Raw => (
+            decoded
+                .iter()
+                .take(max_params)
+                .map(|p| match p {
+                    DecodedValue::Text(s) => DecodedValue::Text(truncate_utf8(s, max_param_bytes)),
+                    DecodedValue::BytesHex(h) => {
+                        DecodedValue::BytesHex(truncate_utf8(h, max_param_bytes))
+                    }
+                    DecodedValue::Json(v) => {
+                        let s = v.to_string();
+                        if s.len() > max_param_bytes {
+                            DecodedValue::Text(truncate_utf8(&s, max_param_bytes))
+                        } else {
+                            DecodedValue::Json(v.clone())
+                        }
+                    }
+                    other => other.clone(),
+                })
+                .collect(),
+            false,
+        ),
     }
 }
 
@@ -1931,7 +2289,7 @@ mod tests {
             let mut ev = base_event(
                 10,
                 Some(99),
-                "SPECTRA_P_1122334455667788",
+                "SPECTRA_1122334455667788",
                 "SELECT * FROM line_items WHERE order_id = $1",
             );
             ev.raw_params = vec![Some(Bytes::from(i.to_string()))];
@@ -1962,7 +2320,7 @@ mod tests {
         let mut q1 = base_event(
             1,
             Some(1),
-            "SPECTRA_P_order",
+            "SPECTRA_order",
             "SELECT id, customer_id FROM orders WHERE id = $1",
         );
         q1.param_oids = vec![OID_TEXT];
@@ -2001,7 +2359,7 @@ mod tests {
         let mut q2 = base_event(
             1,
             Some(1),
-            "SPECTRA_P_cust",
+            "SPECTRA_cust",
             "SELECT id, email FROM customers WHERE id = $1",
         );
         q2.param_oids = vec![OID_TEXT];
@@ -2024,7 +2382,7 @@ mod tests {
         let mut ev = base_event(
             2,
             None,
-            "SPECTRA_P_ins",
+            "SPECTRA_ins",
             "INSERT INTO users (id, email) VALUES ($1, $2)",
         );
         ev.param_oids = vec![OID_INT8, OID_TEXT];
@@ -2062,7 +2420,7 @@ mod tests {
         let mut ev = base_event(
             3,
             Some(77),
-            "SPECTRA_P_slow_bloat",
+            "SPECTRA_slow_bloat",
             "SELECT id, payload_blob FROM audit_logs WHERE id = $1",
         );
         ev.duration_us = 85_000; // 85ms (> 50ms slow_query_ms)
@@ -2185,15 +2543,22 @@ mod tests {
 
     #[test]
     fn test_default_param_redaction_and_literal_masking() {
-        let engine = ObservabilityEngine::new(ObserveConfig::default());
+        // 1. Default Safe mode preserves non-sensitive scalars & short safe literals,
+        //    while redacting emails, sensitive columns (password/token), and long/opaque values.
+        let safe_engine = ObservabilityEngine::new(ObserveConfig::default());
         let mut ev = base_event(
             1,
             None,
-            "H_SECRET",
-            "SELECT * FROM users WHERE email = $1 AND role = 'superadmin'",
+            "H_SAFE",
+            "SELECT * FROM users WHERE id = $1 AND email = $2 AND password_hash = $3 AND status = 'active' AND api_token = 'tok_123'",
         );
-        ev.param_oids = vec![OID_TEXT];
-        ev.raw_params = vec![Some(Bytes::from_static(b"secret@example.com"))];
+        ev.param_oids = vec![OID_INT8, OID_TEXT, OID_TEXT];
+        ev.param_formats = vec![0, 0, 0];
+        ev.raw_params = vec![
+            Some(Bytes::from_static(b"42")),
+            Some(Bytes::from_static(b"secret@example.com")),
+            Some(Bytes::from_static(b"hunter2")),
+        ];
         ev.duration_us = 250_000; // slow
         ev.error = Some(PgWireError {
             severity: "ERROR".to_string(),
@@ -2203,21 +2568,69 @@ mod tests {
             hint: None,
         });
 
-        let rec = engine.record_wire_event(ev);
+        let rec = safe_engine.record_wire_event(ev);
         assert!(rec.params_redacted);
-        assert!(rec.reconstructed_sql.is_none());
-        assert!(!rec.sql.contains("superadmin"));
-        assert!(rec.sql.contains("'[REDACTED]'"));
-        assert_eq!(rec.params, vec![DecodedValue::Text("[REDACTED:text]".to_string())]);
-
-        let page = engine.query_stream(&QueryFilter::default());
-        assert_eq!(page.matched_count, 1);
-        assert!(page.items[0].reconstructed_sql.is_none());
-
-        let diag = engine.diagnostics_summary(10);
+        assert!(rec.sql.contains("'active'"));
+        assert!(!rec.sql.contains("tok_123"));
+        assert_eq!(rec.params[0], DecodedValue::Int(42));
+        assert_eq!(rec.params[1], DecodedValue::Text("[REDACTED:text]".to_string()));
+        assert_eq!(
+            rec.params[2],
+            DecodedValue::Text("[REDACTED:sensitive]".to_string())
+        );
+        let diag = safe_engine.diagnostics_summary(10);
+        assert!(diag.recent_errors[0].reconstructed_sql.contains("id = 42"));
         assert!(!diag.recent_errors[0].reconstructed_sql.contains("secret@example.com"));
-        assert!(!diag.recent_errors[0].reconstructed_sql.contains("superadmin"));
+        assert!(!diag.recent_errors[0].reconstructed_sql.contains("hunter2"));
         assert!(!diag.shadow_explain_candidates[0].explain_sql.contains("secret@example.com"));
+
+        // 2. Strict Redacted mode masks EVERY param & literal and omits reconstructed_sql
+        let strict_engine = ObservabilityEngine::new(ObserveConfig {
+            param_capture_mode: ParamCaptureMode::Redacted,
+            ..Default::default()
+        });
+        let mut ev2 = base_event(
+            2,
+            None,
+            "H_STRICT",
+            "SELECT * FROM users WHERE id = $1 AND status = 'active'",
+        );
+        ev2.param_oids = vec![OID_INT8];
+        ev2.raw_params = vec![Some(Bytes::from_static(b"42"))];
+        let rec2 = strict_engine.record_wire_event(ev2);
+        assert!(rec2.params_redacted);
+        assert!(rec2.reconstructed_sql.is_none());
+        assert!(!rec2.sql.contains("'active'"));
+        assert_eq!(rec2.params, vec![DecodedValue::Text("[REDACTED:int]".to_string())]);
+    }
+
+    #[test]
+    fn test_dynamic_param_capture_mode_dial_ceiling_and_auto_revert() {
+        let engine = ObservabilityEngine::new(ObserveConfig {
+            param_capture_mode: ParamCaptureMode::Redacted,
+            max_param_capture_mode: ParamCaptureMode::Safe,
+            ..Default::default()
+        });
+        assert_eq!(engine.param_capture_mode(), ParamCaptureMode::Redacted);
+        assert_eq!(engine.max_param_capture_mode(), ParamCaptureMode::Safe);
+
+        // Escalating above max_param_capture_mode (Raw > Safe) must fail
+        assert!(engine.set_param_capture_mode(ParamCaptureMode::Raw, Some(60)).is_err());
+        assert_eq!(engine.param_capture_mode(), ParamCaptureMode::Redacted);
+
+        // Escalating within ceiling (Safe <= Safe) succeeds with auto-revert timer
+        let (prev, revert_at) = engine
+            .set_param_capture_mode_at(ParamCaptureMode::Safe, Some(120), 2_000_000)
+            .unwrap();
+        assert_eq!(prev, ParamCaptureMode::Redacted);
+        assert_eq!(revert_at, Some(2_120_000));
+        assert_eq!(engine.param_capture_mode_at(2_050_000), ParamCaptureMode::Safe);
+
+        // Auto-reverts back to Redacted at deadline
+        assert_eq!(
+            engine.param_capture_mode_at(2_120_000),
+            ParamCaptureMode::Redacted
+        );
     }
 
     #[test]

@@ -326,6 +326,11 @@ impl SpectraPgConfig {
                 cfg.observability.param_capture_mode = mode;
             }
         }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__MAX_PARAM_CAPTURE_MODE") {
+            if let Some(mode) = ParamCaptureMode::from_str_lossy(v) {
+                cfg.observability.max_param_capture_mode = mode;
+            }
+        }
         if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__SLOW_QUERY_MS") {
             if let Ok(ms) = v.parse::<u64>() {
                 cfg.observability.slow_query_ms = ms;
@@ -685,6 +690,15 @@ struct UpdateCaptureModeRequest {
     database: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct UpdateParamCaptureModeRequest {
+    param_capture_mode: String,
+    #[serde(default)]
+    duration_secs: Option<u64>,
+    #[serde(default)]
+    database: Option<String>,
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -1012,6 +1026,82 @@ pub async fn handle_admin_request_with_config(
                 "previous_mode": prev_mode,
                 "capture_mode": next_mode,
                 "default_capture_mode": observe.default_capture_mode(),
+                "revert_at_ms": revert_at_ms,
+            }))
+            .unwrap_or_default();
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+        }
+
+        (Method::POST, "/api/v1/observability/param-capture-mode") => {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return Ok(json_resp_cors(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
+                    ));
+                }
+            };
+            let payload: UpdateParamCaptureModeRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(json_resp_cors(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
+                    ));
+                }
+            };
+            let Some(next_mode) = ParamCaptureMode::from_str_lossy(&payload.param_capture_mode)
+            else {
+                return Ok(json_resp_cors(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({
+                        "error": "Invalid param_capture_mode; expected one of: none, redacted, safe, raw"
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ));
+            };
+            let (prev_mode, revert_at_ms) =
+                match observe.set_param_capture_mode(next_mode, payload.duration_secs) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return Ok(json_resp_cors(
+                            StatusCode::FORBIDDEN,
+                            serde_json::to_vec(&json!({
+                                "error": msg,
+                                "max_param_capture_mode": observe.max_param_capture_mode(),
+                            }))
+                            .unwrap_or_default(),
+                            cors_origin.as_deref(),
+                        ));
+                    }
+                };
+            let db_name = pool.metrics_snapshot().database;
+            if next_mode == ParamCaptureMode::Raw {
+                log::warn!(
+                    "[db={}] Admin escalated observability.param_capture_mode: {:?} -> Raw (duration_secs={:?})",
+                    db_name,
+                    prev_mode,
+                    payload.duration_secs
+                );
+            } else {
+                log::info!(
+                    "[db={}] Admin updated observability.param_capture_mode: {:?} -> {:?} (duration_secs={:?})",
+                    db_name,
+                    prev_mode,
+                    next_mode,
+                    payload.duration_secs
+                );
+            }
+            let body = serde_json::to_vec(&json!({
+                "database": db_name,
+                "previous_mode": prev_mode,
+                "param_capture_mode": next_mode,
+                "default_param_capture_mode": observe.default_param_capture_mode(),
+                "max_param_capture_mode": observe.max_param_capture_mode(),
                 "revert_at_ms": revert_at_ms,
             }))
             .unwrap_or_default();
@@ -1460,6 +1550,102 @@ pub async fn handle_admin_request_routed_with_config(
                 "previous_mode": prev_mode,
                 "capture_mode": next_mode,
                 "default_capture_mode": observe.default_capture_mode(),
+                "revert_at_ms": revert_at_ms,
+            }))
+            .unwrap_or_default();
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+        }
+
+        (Method::POST, "/api/v1/observability/param-capture-mode") => {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return Ok(json_resp_cors(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
+                    ));
+                }
+            };
+            let payload: UpdateParamCaptureModeRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(json_resp_cors(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
+                    ));
+                }
+            };
+            let target_db = payload.database.filter(|d| !d.is_empty()).or(query_db);
+            let Some(db_name) = target_db else {
+                return Ok(json_resp_cors(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({
+                        "error": "Explicit 'database' field or ?db=<name> query parameter is required"
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ));
+            };
+            let Some(observe) = observe_registry.get(&db_name) else {
+                return Ok(json_resp_cors(
+                    StatusCode::NOT_FOUND,
+                    serde_json::to_vec(&json!({
+                        "error": format!("Database '{}' is not configured", db_name)
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ));
+            };
+            let Some(next_mode) = ParamCaptureMode::from_str_lossy(&payload.param_capture_mode)
+            else {
+                return Ok(json_resp_cors(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({
+                        "error": "Invalid param_capture_mode; expected one of: none, redacted, safe, raw"
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ));
+            };
+            let (prev_mode, revert_at_ms) =
+                match observe.set_param_capture_mode(next_mode, payload.duration_secs) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return Ok(json_resp_cors(
+                            StatusCode::FORBIDDEN,
+                            serde_json::to_vec(&json!({
+                                "error": msg,
+                                "max_param_capture_mode": observe.max_param_capture_mode(),
+                            }))
+                            .unwrap_or_default(),
+                            cors_origin.as_deref(),
+                        ));
+                    }
+                };
+            if next_mode == ParamCaptureMode::Raw {
+                log::warn!(
+                    "[db={}] Admin escalated observability.param_capture_mode: {:?} -> Raw (duration_secs={:?})",
+                    db_name,
+                    prev_mode,
+                    payload.duration_secs
+                );
+            } else {
+                log::info!(
+                    "[db={}] Admin updated observability.param_capture_mode: {:?} -> {:?} (duration_secs={:?})",
+                    db_name,
+                    prev_mode,
+                    next_mode,
+                    payload.duration_secs
+                );
+            }
+            let body = serde_json::to_vec(&json!({
+                "database": db_name,
+                "previous_mode": prev_mode,
+                "param_capture_mode": next_mode,
+                "default_param_capture_mode": observe.default_param_capture_mode(),
+                "max_param_capture_mode": observe.max_param_capture_mode(),
                 "revert_at_ms": revert_at_ms,
             }))
             .unwrap_or_default();
@@ -2033,6 +2219,10 @@ url = "postgresql://postgres:postgres@127.0.0.1:5432/spectrapg"
                 "none".to_string(),
             ),
             (
+                "SPECTRA_PG__OBSERVABILITY__MAX_PARAM_CAPTURE_MODE".to_string(),
+                "safe".to_string(),
+            ),
+            (
                 "SPECTRA_PG__OBSERVABILITY__MAX_BUFFER_BYTES".to_string(),
                 "4194304".to_string(),
             ),
@@ -2073,6 +2263,10 @@ url = "postgresql://postgres:postgres@127.0.0.1:5432/spectrapg"
         let cfg = SpectraPgConfig::load_with_env(Some("/nonexistent.toml"), &[], &env).unwrap();
         assert_eq!(cfg.observability.capture_mode, QueryCaptureMode::SlowAndErrors);
         assert_eq!(cfg.observability.param_capture_mode, ParamCaptureMode::None);
+        assert_eq!(
+            cfg.observability.max_param_capture_mode,
+            ParamCaptureMode::Safe
+        );
         assert_eq!(cfg.observability.max_buffer_bytes, 4_194_304);
         assert_eq!(cfg.observability.retention_secs, 900);
         assert_eq!(cfg.observability.log_sink.mode, LogSinkMode::RotatingFile);

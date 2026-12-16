@@ -317,6 +317,12 @@
           <option value="sampled">Capture: Sampled</option>
           <option value="off">Capture: Off</option>
         </select>
+        <select id="param-mode-select" title="Runtime parameter redaction level (bounded by max_param_capture_mode)">
+          <option value="none">Params: None</option>
+          <option value="redacted">Params: Redacted</option>
+          <option value="safe">Params: Safe</option>
+          <option value="raw">Params: Raw</option>
+        </select>
         <select id="capture-duration-select" title="Optional auto-revert timer back to startup default">
           <option value="0">Until changed</option>
           <option value="300">Auto-revert: 5m</option>
@@ -324,6 +330,7 @@
           <option value="3600">Auto-revert: 1h</option>
         </select>
         <span id="capture-revert-badge" class="badge badge-warn" style="display:none;"></span>
+        <span id="param-revert-badge" class="badge badge-err" style="display:none;"></span>
         <button class="btn" id="btn-clear-buffer" title="Clear in-memory query ring buffer for selected database">Clear Buffer</button>
         <span id="buffer-status" class="mono" style="font-size:11px;color:var(--muted);"></span>
         <span style="width:1px;height:18px;background:var(--border);"></span>
@@ -548,6 +555,10 @@
       captureMode: 'all',
       defaultCaptureMode: 'all',
       captureRevertAtMs: null,
+      paramCaptureMode: 'safe',
+      defaultParamCaptureMode: 'safe',
+      maxParamCaptureMode: 'raw',
+      paramRevertAtMs: null,
       queries: [],
       slowThresholdMs: 100,
       selectedQueryId: null,
@@ -774,6 +785,89 @@
       }
     });
 
+    const PARAM_MODE_RANK = { none: 0, redacted: 1, safe: 2, raw: 3 };
+
+    function renderParamRevertBadge() {
+      const badge = document.getElementById('param-revert-badge');
+      if (!badge) return;
+      const isRaw = state.paramCaptureMode === 'raw';
+      const hasTimer = !!state.paramRevertAtMs;
+      if (!isRaw && !hasTimer) {
+        badge.style.display = 'none';
+        return;
+      }
+      let txt = isRaw ? 'RAW PARAMS' : `Params: ${state.paramCaptureMode}`;
+      if (hasTimer) {
+        const remSec = Math.max(0, Math.ceil((state.paramRevertAtMs - Date.now()) / 1000));
+        if (remSec > 0) {
+          const mins = Math.floor(remSec / 60);
+          const secs = remSec % 60;
+          const fmt = mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`;
+          txt += ` · reverts in ${fmt} -> ${state.defaultParamCaptureMode}`;
+        } else if (!isRaw) {
+          badge.style.display = 'none';
+          return;
+        }
+      }
+      badge.className = isRaw ? 'badge badge-err' : 'badge badge-warn';
+      badge.textContent = txt;
+      badge.style.display = 'inline-flex';
+    }
+
+    function syncParamModeSelect() {
+      const sel = document.getElementById('param-mode-select');
+      if (!sel) return;
+      const maxRank = PARAM_MODE_RANK[state.maxParamCaptureMode] ?? 3;
+      Array.from(sel.options).forEach(opt => {
+        const rank = PARAM_MODE_RANK[opt.value] ?? 0;
+        opt.disabled = rank > maxRank;
+      });
+      if (document.activeElement !== sel && sel.value !== state.paramCaptureMode) {
+        sel.value = state.paramCaptureMode;
+      }
+    }
+
+    document.getElementById('param-mode-select').addEventListener('change', async (e) => {
+      if (!state.selectedDb) return;
+      const nextMode = e.target.value;
+      const durSecs = Number(document.getElementById('capture-duration-select').value) || 0;
+      try {
+        const res = await apiFetch(`/api/v1/observability/param-capture-mode?db=${encodeURIComponent(state.selectedDb)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            param_capture_mode: nextMode,
+            duration_secs: durSecs > 0 ? durSecs : null,
+          }),
+        });
+        if (res.status === 401) {
+          e.target.value = state.paramCaptureMode;
+          showToast('Admin token required — click Auth Token');
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok) {
+          e.target.value = state.paramCaptureMode;
+          showToast(data.error || 'Failed to update param capture mode');
+          return;
+        }
+        state.paramCaptureMode = data.param_capture_mode || nextMode;
+        state.defaultParamCaptureMode = data.default_param_capture_mode || state.defaultParamCaptureMode;
+        state.maxParamCaptureMode = data.max_param_capture_mode || state.maxParamCaptureMode;
+        state.paramRevertAtMs = data.revert_at_ms || null;
+        syncParamModeSelect();
+        renderParamRevertBadge();
+        showToast(
+          state.paramRevertAtMs
+            ? `Param capture set to ${state.paramCaptureMode} (auto-reverts to ${state.defaultParamCaptureMode})`
+            : `Param capture set to ${state.paramCaptureMode}`
+        );
+        fetchFlow(true);
+      } catch {
+        e.target.value = state.paramCaptureMode;
+      }
+    });
+
     document.getElementById('btn-clear-buffer').addEventListener('click', async () => {
       if (!state.selectedDb) return;
       try {
@@ -857,7 +951,7 @@
         const page = await res.json();
         if (!page || !Array.isArray(page.items)) return;
 
-        // Sync runtime capture mode & auto-revert countdown
+        // Sync runtime capture mode, param capture dial & auto-revert countdowns
         state.captureMode = page.capture_mode || 'all';
         state.defaultCaptureMode = page.default_capture_mode || 'all';
         state.captureRevertAtMs = page.capture_mode_revert_at_ms || null;
@@ -867,15 +961,21 @@
         }
         renderCaptureRevertBadge();
 
+        state.paramCaptureMode = page.param_capture_mode || 'safe';
+        state.defaultParamCaptureMode = page.default_param_capture_mode || 'safe';
+        state.maxParamCaptureMode = page.max_param_capture_mode || 'raw';
+        state.paramRevertAtMs = page.param_capture_mode_revert_at_ms || null;
+        syncParamModeSelect();
+        renderParamRevertBadge();
+
         // Update buffer telemetry badge
         const bufEl = document.getElementById('buffer-status');
         if (bufEl) {
           const cap = Number(page.ring_buffer_capacity) || 4096;
           const usedBytes = Number(page.buffer_bytes) || 0;
           const maxBytes = Number(page.max_buffer_bytes) || 0;
-          const pmode = page.param_capture_mode || 'redacted';
           const dropped = Number(page.dropped_events) || 0;
-          bufEl.textContent = `Buf ${Number(page.total_buffered)||0}/${cap} · ${fmtBytes(usedBytes)}/${fmtBytes(maxBytes)} · params:${pmode}` + (dropped > 0 ? ` · dropped:${dropped}` : '');
+          bufEl.textContent = `Buf ${Number(page.total_buffered)||0}/${cap} · ${fmtBytes(usedBytes)}/${fmtBytes(maxBytes)}` + (dropped > 0 ? ` · dropped:${dropped}` : '');
         }
 
         // Update app dropdown options
