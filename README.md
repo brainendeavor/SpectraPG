@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="#license"><img src="https://img.shields.io/badge/License-MIT%2FApache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-2024%20edition-orange.svg" alt="Rust Edition" /></a>
   <a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/wire-PGv3%20%2B%20PostgREST-2E7DFF.svg" alt="PGv3 + PostgREST" /></a>
   <a href="https://github.com/brainendeavor/SpectraGQL"><img src="https://img.shields.io/badge/gateway-SpectraGQL-00F0FF.svg" alt="SpectraGQL Companion" /></a>
@@ -86,3 +86,14 @@ Or configure via [`spectra-pg.toml`](spectra-pg.toml) and `SPECTRA_PG__*` enviro
 - [PGv3 Wire Protocol & Global Statement Pooling](docs/wire-protocol-and-pooling.md)
 - [PostgREST Automated CRUD & RPC Layer](docs/postgrest-crud-api.md)
 - [Spectra Ecosystem Progressive Integration (`SpectraGQL` & `SpectraFlux`)](docs/spectra-ecosystem-integration.md)
+
+---
+
+## License
+
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project shall be dual-licensed as above, without any additional terms or conditions.
