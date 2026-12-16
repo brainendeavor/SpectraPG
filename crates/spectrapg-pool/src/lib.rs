@@ -139,7 +139,7 @@ impl PoolConfig {
     }
 }
 
-/// Globally cached prepared statement definition (`SPECTRA_P_<hash>`).
+/// Globally cached prepared statement definition (`SPECTRA_<hash>`).
 #[derive(Debug, Clone)]
 pub struct CachedStatementDef {
     pub global_name: String,
@@ -338,7 +338,7 @@ impl BackendConn {
         Ok(())
     }
 
-    /// Registers a global statement name (`SPECTRA_P_<hash>`) on this backend connection.
+    /// Registers a global statement name (`SPECTRA_<hash>`) on this backend connection.
     /// If the backend exceeds `max_cap`, evicts the oldest prepared statement and returns
     /// a `Close('S', evicted)` wire frame to pipeline ahead of the new `Parse`.
     pub fn record_prepared_statement(&mut self, global_name: String, max_cap: usize) -> Option<Bytes> {
@@ -1066,7 +1066,7 @@ impl TransactionPool {
         is_admin_db: bool,
         initial_session_vars: HashMap<String, String>,
     ) -> Result<()> {
-        // Client-local virtual prepared statement table: `client_stmt_name -> global_name (SPECTRA_P_*)`
+        // Client-local virtual prepared statement table: `client_stmt_name -> global_name (SPECTRA_*)`
         let mut client_stmts: HashMap<String, CachedStatementDef> = HashMap::new();
         // Client-local virtual portals: `portal_name -> (CachedStatementDef, param_formats, raw_params)`
         let mut client_portals: HashMap<
@@ -1397,8 +1397,8 @@ impl TransactionPool {
                         if let Some(def) = client_stmts.get(&stmt_name).cloned() {
                             let mut cache_hit = true;
                             if !backend.prepared_statements.contains(&def.global_name) {
-                                // This backend connection doesn't have `SPECTRA_P_<hash>` yet!
-                                // Transparently pipeline `Parse(SPECTRA_P_<hash>)` right before `Bind`!
+                                // This backend connection doesn't have `SPECTRA_<hash>` yet!
+                                // Transparently pipeline `Parse(SPECTRA_<hash>)` right before `Bind`!
                                 if let Some(evict_close) = backend.record_prepared_statement(
                                     def.global_name.clone(),
                                     self.config.max_cached_statements_per_backend,
@@ -1442,7 +1442,7 @@ impl TransactionPool {
 
                     FrontendMessage::Close { target, name } => {
                         if target == b'S' {
-                            // Keep the global `SPECTRA_P_*` statement alive on the backend so other
+                            // Keep the global `SPECTRA_*` statement alive on the backend so other
                             // clients/transactions can reuse it, and reply `CloseComplete ('3')`!
                             client_stmts.remove(&name);
                             client_stream.write_all(&encode_close_complete()).await?;

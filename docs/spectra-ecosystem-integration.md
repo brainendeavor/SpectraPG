@@ -4,7 +4,7 @@ While `SpectraPG` is 100% standalone by default, it provides progressive enhance
 
 ## 1. `SpectraFlux` + `SpectraPG`
 - `SpectraFlux`'s `PostgresDb` sets `application_name=spectra-flux` and uses `client.prepare_cached(sql).await` inside `PostgresTx::execute` and `PostgresTx::query`.
-- When pointed at `SpectraPG` (`:6432`), per-connection prepared statements from all `SpectraFlux` worker instances are deduplicated into `SpectraPG`'s global `SPECTRA_P_<hash>` cache across a shared pool of physical PostgreSQL connections.
+- When pointed at `SpectraPG` (`:6432`), per-connection prepared statements from all `SpectraFlux` worker instances are deduplicated into `SpectraPG`'s global `SPECTRA_<hash>` cache across a shared pool of physical PostgreSQL connections.
 
 ## 2. Zero-Touch Causal Value & Foreign-Key Fingerprinting
 - `SpectraGQL` or `SpectraFlux` can register active operations via `POST /api/v1/correlate/operations` on `SpectraPG`'s Admin API (`:6433`):

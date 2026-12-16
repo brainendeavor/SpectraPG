@@ -102,7 +102,7 @@ mod tests {
             "SELECT id, total FROM orders WHERE customer_id = $1",
             &[OID_UUID],
         );
-        assert!(global_name.starts_with("SPECTRA_P_"));
+        assert!(global_name.starts_with("SPECTRA_"));
 
         let rewritten_bytes = rewrite_bind_frame_stmt(&bind_wf, &global_name).unwrap();
         let mut rbuf = BytesMut::from(&rewritten_bytes[..]);

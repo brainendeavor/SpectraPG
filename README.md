@@ -32,14 +32,14 @@ When paired with `SpectraGQL` and/or `SpectraFlux`, `SpectraPG` progressively en
    - Preserves session-level `SET` variables (`TimeZone`, `search_path`, `application_name`, `role`) across transaction checkouts.
    - Supports standard `PgBouncer` administrative commands (`SHOW POOLS`, `SHOW STATS`, `SHOW CLIENTS`, `SHOW SERVERS`, `SHOW VERSION`, `PAUSE`, `RESUME`, `RELOAD`) when connected to the virtual `spectrapg` or `pgbouncer` database.
 
-2. **Global Prepared Statement Remapper (`SPECTRA_P_<hash>`)**
+2. **Global Prepared Statement Remapper (`SPECTRA_<hash>`)**
    - Intercepts Extended Query Protocol `Parse ('P')`, `Describe ('D')`, `Bind ('B')`, and `Close ('C')` frames.
-   - Normalizes SQL text and hashes `(normalized_sql, param_oids)` into a deterministic global identifier (`SPECTRA_P_<16_hex>`).
+   - Normalizes SQL text and hashes `(normalized_sql, param_oids)` into a deterministic global identifier (`SPECTRA_<16_hex>`).
    - Shares prepared statements across **all client connections and worker processes**—eliminating redundant PostgreSQL parse/plan overhead and fixing traditional transaction-pooling prepared statement collisions automatically.
 
 3. **Off-Hot-Path Wire Observability & Standalone Diagnostics (`:6433`)**
    - Clones zero-copy `Bytes` slices (`O(1)` reference-count bump) to an asynchronous observability engine.
-   - **Standalone N+1 Query Burst Detector:** Automatically flags when a client executes the same `SPECTRA_P_*` statement $\ge N$ times inside a transaction or burst window and recommends batched `= ANY($1)` rewrites.
+   - **Standalone N+1 Query Burst Detector:** Automatically flags when a client executes the same `SPECTRA_*` statement $\ge N$ times inside a transaction or burst window and recommends batched `= ANY($1)` rewrites.
    - **Idle-in-Transaction Bottleneck Tracker:** Identifies clients holding open transactions idle while waiting on application logic.
    - **Error SQL Reconstruction:** Decodes binary and text `$1..$N` parameters (`UUID`, `INT2/4/8`, `FLOAT4/8`, `TEXT`, `JSONB`, `TIMESTAMPTZ`, `BOOL`) and logs the full reconstructed SQL query whenever PostgreSQL returns an `ErrorResponse ('E')`.
    - **DataRow Payload Bloat Inspector:** Measures wire bytes per column to spot oversized `JSONB`/`TEXT` columns.
@@ -72,7 +72,7 @@ Or configure via [`spectra-pg.toml`](spectra-pg.toml) and `SPECTRA_PG__*` enviro
 | :--- | :--- |
 | [`spectrapg-protocol`](crates/spectrapg-protocol/src/lib.rs) | Zero-copy PGv3 wire framing (`WireFrame`), startup packets, Extended Protocol rewriters, and `$1..$N` binary/text decoders. |
 | [`spectrapg-catalog`](crates/spectrapg-catalog/src/lib.rs) | Live `pg_catalog` introspection, OID dictionary, and bidirectional foreign-key relational graph. |
-| [`spectrapg-pool`](crates/spectrapg-pool/src/lib.rs) | Smart transaction pooler, `SPECTRA_P_<hash>` global prepared statement remapper, session state coordinator, and `PgBouncer` admin console. |
+| [`spectrapg-pool`](crates/spectrapg-pool/src/lib.rs) | Smart transaction pooler, `SPECTRA_<hash>` global prepared statement remapper, session state coordinator, and `PgBouncer` admin console. |
 | [`spectrapg-observe`](crates/spectrapg-observe/src/lib.rs) | Off-hot-path diagnostics engine (N+1 detector, idle-in-tx tracker, bloat inspector, error reconstructor) & optional Spectra causal correlator. |
 | [`spectrapg-rest`](crates/spectrapg-rest/src/lib.rs) | PostgREST-compatible HTTP/JSON CRUD, foreign-key embedding, RPC compiler, and OpenAPI 3.1 generator. |
 | [`spectrapg-server`](crates/spectrapg-server/src/lib.rs) | Main binary (`spectrapg`), CLI/TOML configuration, and `:6433` Admin UI & Prometheus server. |

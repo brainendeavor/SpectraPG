@@ -397,7 +397,7 @@ impl FrontendMessage {
     }
 }
 
-/// Rewrites a `'P'` (Parse) message with a new backend statement name (e.g., `SPECTRA_P_<hash>`).
+/// Rewrites a `'P'` (Parse) message with a new backend statement name (e.g., `SPECTRA_<hash>`).
 pub fn encode_parse_frame(stmt_name: &str, query: &str, param_oids: &[u32]) -> Bytes {
     let body_len = 4 + stmt_name.len() + 1 + query.len() + 1 + 2 + (param_oids.len() * 4);
     let mut buf = BytesMut::with_capacity(1 + body_len);

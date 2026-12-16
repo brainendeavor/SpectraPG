@@ -3,7 +3,7 @@
 # SpectraPG — Tier 2 Live PostgreSQL 16 End-to-End Verification Suite
 # ==============================================================================
 # Verifies SpectraPG against a live PostgreSQL 16 server:
-#   1. PGv3 Wire Transaction Pooling & Global Prepared Statement Cache (`SPECTRA_P_*`)
+#   1. PGv3 Wire Transaction Pooling & Global Prepared Statement Cache (`SPECTRA_*`)
 #   2. PgBouncer-compatible Admin Console (`SHOW POOLS`, `SHOW STATS`, `SHOW DATABASES`)
 #   3. Live `pg_catalog` Introspection & `LISTEN/NOTIFY` Schema Hot-Reload (`NOTIFY pgrst`)
 #   4. PostgREST Automated HTTP/JSON CRUD, FK Resource Embedding, Upsert & `/rpc/:fn`

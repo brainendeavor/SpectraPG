@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Smart PGv3 transaction pooler, global prepared statement remapper (SPECTRA_P_*), session state tracker, and PgBouncer-compatible admin console"
+description = "Smart PGv3 transaction pooler, global prepared statement remapper (SPECTRA_*), session state tracker, and PgBouncer-compatible admin console"
 
 [dependencies]
 anyhow.workspace = true

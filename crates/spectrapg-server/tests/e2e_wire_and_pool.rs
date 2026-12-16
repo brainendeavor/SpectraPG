@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 /// Creates an in-memory PGv3 mock PostgreSQL backend connector that records how many physical backend
 /// connections and `Parse ('P')` frames it actually receives on the wire, plus a log of all `SimpleQuery`
 /// SQL strings executed on the backend, proving that `SpectraPG` multiplexes clients, deduplicates
-/// prepared statements via `SPECTRA_P_<hash>`, and isolates session state.
+/// prepared statements via `SPECTRA_<hash>`, and isolates session state.
 fn create_mock_postgres_connector() -> (
     BackendConnector,
     Arc<AtomicUsize>,
@@ -125,8 +125,8 @@ fn create_mock_postgres_connector() -> (
                                 ..
                             } => {
                                 assert!(
-                                    stmt_name.starts_with("SPECTRA_P_"),
-                                    "Expected global SPECTRA_P_* statement name on backend, got {}",
+                                    stmt_name.starts_with("SPECTRA_"),
+                                    "Expected global SPECTRA_* statement name on backend, got {}",
                                     stmt_name
                                 );
                                 last_param_oid = param_oids.first().copied().unwrap_or(OID_INT8);
@@ -156,7 +156,7 @@ fn create_mock_postgres_connector() -> (
                                 let _ = server_end.write_all(&rd).await;
                             }
                             FrontendMessage::Bind { stmt_name, .. } => {
-                                assert!(stmt_name.starts_with("SPECTRA_P_"));
+                                assert!(stmt_name.starts_with("SPECTRA_"));
                                 let _ = server_end.write_all(&encode_bind_complete()).await;
                             }
                             FrontendMessage::Execute { .. } => {
@@ -344,7 +344,7 @@ async fn test_end_to_end_transaction_pooling_statement_remapping_n1_and_postgres
     }
 
     // 3. Client 2 prepares and executes the EXACT same SQL query on its own connection.
-    // Because SpectraPG maps both to `SPECTRA_P_<hash>` and multiplexes onto the single backend connection,
+    // Because SpectraPG maps both to `SPECTRA_<hash>` and multiplexes onto the single backend connection,
     // the physical backend only ever received 1 `Parse ('P')` frame total!
     let stmt2 = client2
         .prepare("SELECT name FROM items WHERE id = $1")
@@ -354,7 +354,7 @@ async fn test_end_to_end_transaction_pooling_statement_remapping_n1_and_postgres
     assert_eq!(rows2[0].get::<_, &str>(0), "widget");
 
     // Client 1 runs `DEALLOCATE ALL` and `SET TimeZone = 'UTC'` (virtual session commands):
-    // SpectraPG intercepts them so Client 2's shared backend statement `SPECTRA_P_*` is NOT destroyed!
+    // SpectraPG intercepts them so Client 2's shared backend statement `SPECTRA_*` is NOT destroyed!
     client1.batch_execute("DEALLOCATE ALL").await.unwrap();
     client1.batch_execute("SET TimeZone = 'UTC'").await.unwrap();
     let rows2_after = client2.query(&stmt2, &[&99i64]).await.unwrap();
@@ -368,7 +368,7 @@ async fn test_end_to_end_transaction_pooling_statement_remapping_n1_and_postgres
     assert_eq!(
         backend_parses.load(Ordering::SeqCst),
         1,
-        "Expected Global Prepared Statement Cache (SPECTRA_P_*) to parse only once on the backend!"
+        "Expected Global Prepared Statement Cache (SPECTRA_*) to parse only once on the backend!"
     );
 
     // 4. Verify PgBouncer-compatible Admin Console (`SHOW POOLS`) over the PGv3 wire protocol

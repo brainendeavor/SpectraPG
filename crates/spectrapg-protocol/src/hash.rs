@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-/// Computes the deterministic global prepared statement identifier (`SPECTRA_P_<16_hex_chars>`)
+/// Computes the deterministic global prepared statement identifier (`SPECTRA_<16_hex_chars>`)
 /// from the normalized SQL query text and parameter OID list.
 pub fn compute_statement_hash(sql: &str, param_oids: &[u32]) -> String {
     compute_statement_hash_scoped(sql, param_oids, None)
@@ -33,8 +33,8 @@ pub fn compute_statement_hash_scoped(
         }
     }
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(26);
-    hex.push_str("SPECTRA_P_");
+    let mut hex = String::with_capacity(24);
+    hex.push_str("SPECTRA_");
     for &b in &digest[0..8] {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{:02x}", b);
@@ -44,7 +44,7 @@ pub fn compute_statement_hash_scoped(
 
 /// Normalizes SQL whitespace and strips top-level `/* ... */` comments so that semantically
 /// identical queries (even with varying `sqlcommenter` trace comments) share the same global
-/// `SPECTRA_P_<hash>` prepared statement!
+/// `SPECTRA_<hash>` prepared statement!
 pub fn normalize_sql(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let bytes = sql.as_bytes();
