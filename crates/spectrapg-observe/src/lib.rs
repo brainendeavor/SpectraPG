@@ -14,7 +14,8 @@ use spectrapg_protocol::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 const MAX_EXTERNAL_OP_SCALARS: usize = 256;
@@ -44,6 +45,32 @@ impl QueryCaptureMode {
             _ => None,
         }
     }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::All => 0,
+            Self::SlowAndErrors => 1,
+            Self::Sampled => 2,
+            Self::Off => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::All,
+            1 => Self::SlowAndErrors,
+            2 => Self::Sampled,
+            3 => Self::Off,
+            _ => Self::All,
+        }
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Controls how bind parameters and SQL string literals are stored and exposed.
@@ -395,6 +422,9 @@ pub struct DiagnosticsSummary {
     pub max_buffer_bytes: usize,
     pub dropped_events: u64,
     pub capture_mode: QueryCaptureMode,
+    pub default_capture_mode: QueryCaptureMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_mode_revert_at_ms: Option<u64>,
     pub param_capture_mode: ParamCaptureMode,
     pub n_plus_one_alerts: Vec<NPlusOneAlert>,
     pub idle_in_tx_alerts: Vec<IdleInTxAlert>,
@@ -454,6 +484,9 @@ pub struct QueryStreamPage {
     pub max_buffer_bytes: usize,
     pub dropped_events: u64,
     pub capture_mode: QueryCaptureMode,
+    pub default_capture_mode: QueryCaptureMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_mode_revert_at_ms: Option<u64>,
     pub param_capture_mode: ParamCaptureMode,
     pub matched_count: usize,
     pub latest_id: u64,
@@ -465,6 +498,9 @@ pub struct QueryStreamPage {
 #[derive(Clone)]
 pub struct ObservabilityEngine {
     config: ObserveConfig,
+    default_capture_mode: QueryCaptureMode,
+    capture_mode: Arc<AtomicU8>,
+    capture_mode_revert_at_ms: Arc<AtomicU64>,
     next_id: Arc<AtomicU64>,
     total_queries: Arc<AtomicU64>,
     total_errors: Arc<AtomicU64>,
@@ -489,10 +525,14 @@ impl ObservabilityEngine {
 
     fn build(config: ObserveConfig, db_name: Option<&str>, multi_db: bool) -> Self {
         let cap = config.ring_buffer_capacity.max(1);
+        let default_mode = config.capture_mode;
         let log_sink = QueryLogSink::from_config(&config.log_sink, db_name, multi_db)
             .map(|s| Arc::new(Mutex::new(s)));
         Self {
             config,
+            default_capture_mode: default_mode,
+            capture_mode: Arc::new(AtomicU8::new(default_mode.to_u8())),
+            capture_mode_revert_at_ms: Arc::new(AtomicU64::new(0)),
             next_id: Arc::new(AtomicU64::new(1)),
             total_queries: Arc::new(AtomicU64::new(0)),
             total_errors: Arc::new(AtomicU64::new(0)),
@@ -513,6 +553,79 @@ impl ObservabilityEngine {
             tap_tx: None,
             log_sink,
         }
+    }
+
+    /// Returns the startup default `QueryCaptureMode` configured for this database.
+    pub fn default_capture_mode(&self) -> QueryCaptureMode {
+        self.default_capture_mode
+    }
+
+    /// Lock-free read of the active `QueryCaptureMode`, atomically auto-reverting to
+    /// `default_capture_mode` if an optional auto-revert deadline has expired.
+    pub fn capture_mode(&self) -> QueryCaptureMode {
+        self.capture_mode_at(current_unix_ms())
+    }
+
+    pub(crate) fn capture_mode_at(&self, now_ms: u64) -> QueryCaptureMode {
+        let revert_at = self.capture_mode_revert_at_ms.load(Ordering::Relaxed);
+        if revert_at != 0 && now_ms >= revert_at {
+            if self
+                .capture_mode_revert_at_ms
+                .compare_exchange(revert_at, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                let prev = QueryCaptureMode::from_u8(
+                    self.capture_mode
+                        .swap(self.default_capture_mode.to_u8(), Ordering::AcqRel),
+                );
+                if prev != self.default_capture_mode {
+                    log::info!(
+                        "Auto-reverted observability.capture_mode from {:?} back to {:?}",
+                        prev,
+                        self.default_capture_mode
+                    );
+                }
+            }
+        }
+        QueryCaptureMode::from_u8(self.capture_mode.load(Ordering::Relaxed))
+    }
+
+    /// Returns the active auto-revert Unix timestamp in milliseconds, if any.
+    pub fn capture_mode_revert_at_ms(&self) -> Option<u64> {
+        let _ = self.capture_mode();
+        let ts = self.capture_mode_revert_at_ms.load(Ordering::Relaxed);
+        if ts == 0 { None } else { Some(ts) }
+    }
+
+    /// Dynamically updates `capture_mode` for this database with an optional auto-revert
+    /// duration in seconds (`None` or `Some(0)` persists until changed again).
+    /// Returns `(previous_mode, revert_at_ms)`.
+    pub fn set_capture_mode(
+        &self,
+        mode: QueryCaptureMode,
+        duration_secs: Option<u64>,
+    ) -> (QueryCaptureMode, Option<u64>) {
+        self.set_capture_mode_at(mode, duration_secs, current_unix_ms())
+    }
+
+    pub(crate) fn set_capture_mode_at(
+        &self,
+        mode: QueryCaptureMode,
+        duration_secs: Option<u64>,
+        now_ms: u64,
+    ) -> (QueryCaptureMode, Option<u64>) {
+        let prev = self.capture_mode_at(now_ms);
+        let revert_at = match duration_secs {
+            Some(secs) if secs > 0 && mode != self.default_capture_mode => {
+                let clamped = secs.clamp(1, 86_400);
+                Some(now_ms.saturating_add(clamped.saturating_mul(1000)))
+            }
+            _ => None,
+        };
+        self.capture_mode.store(mode.to_u8(), Ordering::Release);
+        self.capture_mode_revert_at_ms
+            .store(revert_at.unwrap_or(0), Ordering::Release);
+        (prev, revert_at)
     }
 
     /// Clears all buffered queries from this database's in-memory ring buffer.
@@ -600,9 +713,10 @@ impl ObservabilityEngine {
         let is_slow = ev.duration_us >= self.config.slow_query_ms * 1000;
         let has_error = ev.error.is_some();
         let params_redacted = self.config.param_capture_mode != ParamCaptureMode::Raw;
+        let active_capture_mode = self.capture_mode();
 
         // Fast short-circuit when capture_mode == Off (counters still updated above)
-        if self.config.capture_mode == QueryCaptureMode::Off {
+        if active_capture_mode == QueryCaptureMode::Off {
             return RecordedQuery {
                 id,
                 timestamp_ms: ev.timestamp_ms,
@@ -780,7 +894,7 @@ impl ObservabilityEngine {
         let should_buffer = if ignored {
             false
         } else {
-            match self.config.capture_mode {
+            match active_capture_mode {
                 QueryCaptureMode::All => true,
                 QueryCaptureMode::SlowAndErrors => is_slow || has_error,
                 QueryCaptureMode::Sampled => {
@@ -1094,6 +1208,8 @@ impl ObservabilityEngine {
             .take(max_recent_queries)
             .cloned()
             .collect();
+        let active_mode = self.capture_mode();
+        let revert_at_ms = self.capture_mode_revert_at_ms();
         DiagnosticsSummary {
             total_queries: self.total_queries.load(Ordering::Relaxed),
             total_errors: self.total_errors.load(Ordering::Relaxed),
@@ -1101,7 +1217,9 @@ impl ObservabilityEngine {
             buffer_bytes: st.queries_bytes,
             max_buffer_bytes: self.config.max_buffer_bytes,
             dropped_events: self.dropped_events.load(Ordering::Relaxed),
-            capture_mode: self.config.capture_mode,
+            capture_mode: active_mode,
+            default_capture_mode: self.default_capture_mode,
+            capture_mode_revert_at_ms: revert_at_ms,
             param_capture_mode: self.config.param_capture_mode,
             n_plus_one_alerts: st.n_plus_one_alerts.iter().cloned().collect(),
             idle_in_tx_alerts: st.idle_in_tx_alerts.iter().cloned().collect(),
@@ -1273,6 +1391,8 @@ impl ObservabilityEngine {
             }
         }
 
+        let active_mode = self.capture_mode();
+        let revert_at_ms = self.capture_mode_revert_at_ms();
         QueryStreamPage {
             items,
             total_buffered,
@@ -1280,7 +1400,9 @@ impl ObservabilityEngine {
             buffer_bytes: st.queries_bytes,
             max_buffer_bytes: self.config.max_buffer_bytes,
             dropped_events: self.dropped_events.load(Ordering::Relaxed),
-            capture_mode: self.config.capture_mode,
+            capture_mode: active_mode,
+            default_capture_mode: self.default_capture_mode,
+            capture_mode_revert_at_ms: revert_at_ms,
             param_capture_mode: self.config.param_capture_mode,
             matched_count,
             latest_id,
@@ -2142,5 +2264,38 @@ mod tests {
         hc.duration_us = 100;
         all_engine.record_wire_event(hc);
         assert_eq!(all_engine.query_stream(&QueryFilter::default()).total_buffered, 0);
+    }
+
+    #[test]
+    fn test_dynamic_capture_mode_toggle_and_auto_revert() {
+        let engine = ObservabilityEngine::new(ObserveConfig {
+            capture_mode: QueryCaptureMode::SlowAndErrors,
+            ..Default::default()
+        });
+        assert_eq!(engine.default_capture_mode(), QueryCaptureMode::SlowAndErrors);
+        assert_eq!(engine.capture_mode(), QueryCaptureMode::SlowAndErrors);
+
+        // Temporarily switch to All for 60s at t=1_000_000ms
+        let (prev, revert_at) =
+            engine.set_capture_mode_at(QueryCaptureMode::All, Some(60), 1_000_000);
+        assert_eq!(prev, QueryCaptureMode::SlowAndErrors);
+        assert_eq!(revert_at, Some(1_060_000));
+        assert_eq!(engine.capture_mode_at(1_030_000), QueryCaptureMode::All);
+
+        // At t=1_060_000ms, reading capture_mode atomically reverts back to SlowAndErrors
+        assert_eq!(
+            engine.capture_mode_at(1_060_000),
+            QueryCaptureMode::SlowAndErrors
+        );
+        assert_eq!(engine.capture_mode_revert_at_ms.load(Ordering::Relaxed), 0);
+
+        // Toggle to Off indefinitely and verify fast queries are not buffered
+        let (prev2, rev2) = engine.set_capture_mode(QueryCaptureMode::Off, None);
+        assert_eq!(prev2, QueryCaptureMode::SlowAndErrors);
+        assert_eq!(rev2, None);
+        let ev = base_event(1, None, "H_OFF", "SELECT * FROM items");
+        engine.record_wire_event(ev);
+        assert_eq!(engine.query_stream(&QueryFilter::default()).total_buffered, 0);
+        assert_eq!(engine.diagnostics_summary(0).total_queries, 1);
     }
 }

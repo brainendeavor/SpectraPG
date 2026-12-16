@@ -311,6 +311,19 @@
           <option value="5000">5s</option>
         </select>
         <button class="btn" id="btn-refresh-now">Refresh</button>
+        <select id="capture-mode-select" title="Runtime query capture mode for this database">
+          <option value="all">Capture: All</option>
+          <option value="slow_and_errors">Capture: Slow &amp; Errors</option>
+          <option value="sampled">Capture: Sampled</option>
+          <option value="off">Capture: Off</option>
+        </select>
+        <select id="capture-duration-select" title="Optional auto-revert timer back to startup default">
+          <option value="0">Until changed</option>
+          <option value="300">Auto-revert: 5m</option>
+          <option value="900">Auto-revert: 15m</option>
+          <option value="3600">Auto-revert: 1h</option>
+        </select>
+        <span id="capture-revert-badge" class="badge badge-warn" style="display:none;"></span>
         <button class="btn" id="btn-clear-buffer" title="Clear in-memory query ring buffer for selected database">Clear Buffer</button>
         <span id="buffer-status" class="mono" style="font-size:11px;color:var(--muted);"></span>
         <span style="width:1px;height:18px;background:var(--border);"></span>
@@ -531,6 +544,9 @@
       pollMs: 1500,
       pollTimer: null,
       filters: { q: '', app: '', verb: '', errors_only: false, slow_only: false, cache: '', min_ms: '', tx_id: null, statement_hash: '' },
+      captureMode: 'all',
+      defaultCaptureMode: 'all',
+      captureRevertAtMs: null,
       queries: [],
       slowThresholdMs: 100,
       selectedQueryId: null,
@@ -697,6 +713,64 @@
       }
     });
 
+    function renderCaptureRevertBadge() {
+      const badge = document.getElementById('capture-revert-badge');
+      if (!badge) return;
+      if (!state.captureRevertAtMs) {
+        badge.style.display = 'none';
+        return;
+      }
+      const remSec = Math.max(0, Math.ceil((state.captureRevertAtMs - Date.now()) / 1000));
+      if (remSec <= 0) {
+        badge.style.display = 'none';
+        return;
+      }
+      const mins = Math.floor(remSec / 60);
+      const secs = remSec % 60;
+      const fmt = mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`;
+      badge.textContent = `Reverts in ${fmt} -> ${state.defaultCaptureMode}`;
+      badge.style.display = 'inline-flex';
+    }
+
+    document.getElementById('capture-mode-select').addEventListener('change', async (e) => {
+      if (!state.selectedDb) return;
+      const nextMode = e.target.value;
+      const durSecs = Number(document.getElementById('capture-duration-select').value) || 0;
+      try {
+        const res = await apiFetch(`/api/v1/observability/capture-mode?db=${encodeURIComponent(state.selectedDb)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            capture_mode: nextMode,
+            duration_secs: durSecs > 0 ? durSecs : null,
+          }),
+        });
+        if (res.status === 401) {
+          e.target.value = state.captureMode;
+          showToast('Admin token required — click Auth Token');
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok) {
+          e.target.value = state.captureMode;
+          showToast(data.error || 'Failed to update capture mode');
+          return;
+        }
+        state.captureMode = data.capture_mode || nextMode;
+        state.defaultCaptureMode = data.default_capture_mode || state.defaultCaptureMode;
+        state.captureRevertAtMs = data.revert_at_ms || null;
+        renderCaptureRevertBadge();
+        showToast(
+          state.captureRevertAtMs
+            ? `Capture mode set to ${state.captureMode} (auto-reverts to ${state.defaultCaptureMode})`
+            : `Capture mode set to ${state.captureMode}`
+        );
+        fetchFlow(true);
+      } catch {
+        e.target.value = state.captureMode;
+      }
+    });
+
     document.getElementById('btn-clear-buffer').addEventListener('click', async () => {
       if (!state.selectedDb) return;
       try {
@@ -779,16 +853,25 @@
         const page = await res.json();
         if (!page || !Array.isArray(page.items)) return;
 
+        // Sync runtime capture mode & auto-revert countdown
+        state.captureMode = page.capture_mode || 'all';
+        state.defaultCaptureMode = page.default_capture_mode || 'all';
+        state.captureRevertAtMs = page.capture_mode_revert_at_ms || null;
+        const modeSel = document.getElementById('capture-mode-select');
+        if (modeSel && document.activeElement !== modeSel && modeSel.value !== state.captureMode) {
+          modeSel.value = state.captureMode;
+        }
+        renderCaptureRevertBadge();
+
         // Update buffer telemetry badge
         const bufEl = document.getElementById('buffer-status');
         if (bufEl) {
           const cap = Number(page.ring_buffer_capacity) || 4096;
           const usedBytes = Number(page.buffer_bytes) || 0;
           const maxBytes = Number(page.max_buffer_bytes) || 0;
-          const mode = page.capture_mode || 'all';
           const pmode = page.param_capture_mode || 'redacted';
           const dropped = Number(page.dropped_events) || 0;
-          bufEl.textContent = `Buf ${Number(page.total_buffered)||0}/${cap} · ${fmtBytes(usedBytes)}/${fmtBytes(maxBytes)} · ${mode} · params:${pmode}` + (dropped > 0 ? ` · dropped:${dropped}` : '');
+          bufEl.textContent = `Buf ${Number(page.total_buffered)||0}/${cap} · ${fmtBytes(usedBytes)}/${fmtBytes(maxBytes)} · params:${pmode}` + (dropped > 0 ? ` · dropped:${dropped}` : '');
         }
 
         // Update app dropdown options
@@ -834,7 +917,10 @@
     function renderFlowTable() {
       const tbody = document.getElementById('flow-tbody');
       if (!state.queries.length) {
-        tbody.innerHTML = `<tr><td colspan="10" class="empty-state">No queries match the current filter.</td></tr>`;
+        const msg = state.captureMode === 'off'
+          ? 'Query capture is OFF for this pool — Prometheus counters remain active.'
+          : 'No queries match the current filter.';
+        tbody.innerHTML = `<tr><td colspan="10" class="empty-state">${msg}</td></tr>`;
         return;
       }
       const maxDur = Math.max(1000, ...state.queries.map(q => Number(q.duration_us) || 0));

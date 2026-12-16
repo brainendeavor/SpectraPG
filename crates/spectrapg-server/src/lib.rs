@@ -676,6 +676,15 @@ struct AdminSqlRequest {
     database: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct UpdateCaptureModeRequest {
+    capture_mode: String,
+    #[serde(default)]
+    duration_secs: Option<u64>,
+    #[serde(default)]
+    database: Option<String>,
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -953,6 +962,58 @@ pub async fn handle_admin_request_with_config(
         (Method::POST, "/api/v1/queries/clear") => {
             let cleared = observe.clear_queries();
             let body = serde_json::to_vec(&json!({ "cleared": cleared })).unwrap_or_default();
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+        }
+
+        (Method::POST, "/api/v1/observability/capture-mode") => {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return Ok(json_resp_cors(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
+                    ));
+                }
+            };
+            let payload: UpdateCaptureModeRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(json_resp_cors(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
+                    ));
+                }
+            };
+            let Some(next_mode) = QueryCaptureMode::from_str_lossy(&payload.capture_mode) else {
+                return Ok(json_resp_cors(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({
+                        "error": "Invalid capture_mode; expected one of: all, slow_and_errors, sampled, off"
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ));
+            };
+            let (prev_mode, revert_at_ms) =
+                observe.set_capture_mode(next_mode, payload.duration_secs);
+            let db_name = pool.metrics_snapshot().database;
+            log::info!(
+                "[db={}] Admin updated observability.capture_mode: {:?} -> {:?} (duration_secs={:?})",
+                db_name,
+                prev_mode,
+                next_mode,
+                payload.duration_secs
+            );
+            let body = serde_json::to_vec(&json!({
+                "database": db_name,
+                "previous_mode": prev_mode,
+                "capture_mode": next_mode,
+                "default_capture_mode": observe.default_capture_mode(),
+                "revert_at_ms": revert_at_ms,
+            }))
+            .unwrap_or_default();
             Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
@@ -1329,6 +1390,78 @@ pub async fn handle_admin_request_routed_with_config(
             let cleared = observe.clear_queries();
             let body = serde_json::to_vec(&json!({ "cleared": cleared, "database": db_name }))
                 .unwrap_or_default();
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+        }
+
+        (Method::POST, "/api/v1/observability/capture-mode") => {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return Ok(json_resp_cors(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
+                    ));
+                }
+            };
+            let payload: UpdateCaptureModeRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(json_resp_cors(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
+                    ));
+                }
+            };
+            let target_db = payload.database.filter(|d| !d.is_empty()).or(query_db);
+            let Some(db_name) = target_db else {
+                return Ok(json_resp_cors(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({
+                        "error": "Explicit 'database' field or ?db=<name> query parameter is required"
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ));
+            };
+            let Some(observe) = observe_registry.get(&db_name) else {
+                return Ok(json_resp_cors(
+                    StatusCode::NOT_FOUND,
+                    serde_json::to_vec(&json!({
+                        "error": format!("Database '{}' is not configured", db_name)
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ));
+            };
+            let Some(next_mode) = QueryCaptureMode::from_str_lossy(&payload.capture_mode) else {
+                return Ok(json_resp_cors(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({
+                        "error": "Invalid capture_mode; expected one of: all, slow_and_errors, sampled, off"
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ));
+            };
+            let (prev_mode, revert_at_ms) =
+                observe.set_capture_mode(next_mode, payload.duration_secs);
+            log::info!(
+                "[db={}] Admin updated observability.capture_mode: {:?} -> {:?} (duration_secs={:?})",
+                db_name,
+                prev_mode,
+                next_mode,
+                payload.duration_secs
+            );
+            let body = serde_json::to_vec(&json!({
+                "database": db_name,
+                "previous_mode": prev_mode,
+                "capture_mode": next_mode,
+                "default_capture_mode": observe.default_capture_mode(),
+                "revert_at_ms": revert_at_ms,
+            }))
+            .unwrap_or_default();
             Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
