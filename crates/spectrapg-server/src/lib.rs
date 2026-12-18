@@ -1,4 +1,5 @@
 pub mod admin_ui;
+pub mod error_codes;
 
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
@@ -921,9 +922,11 @@ pub async fn handle_admin_request_with_config(
     if !is_public_route && !verify_admin_token(&req, &admin_cfg.admin_token) {
         return Ok(json_resp_cors(
             StatusCode::UNAUTHORIZED,
-            serde_json::to_vec(&json!({
-                "error": "Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints"
-            }))
+            serde_json::to_vec(&error_codes::PG_CFG_0001.json_body(
+                "Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints",
+                "Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints",
+                None,
+            ))
             .unwrap_or_default(),
             cors_origin.as_deref(),
         ));
@@ -1423,9 +1426,11 @@ pub async fn handle_admin_request_routed_with_config(
     if !is_public_route && !verify_admin_token(&req, &admin_cfg.admin_token) {
         return Ok(json_resp_cors(
             StatusCode::UNAUTHORIZED,
-            serde_json::to_vec(&json!({
-                "error": "Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints"
-            }))
+            serde_json::to_vec(&error_codes::PG_CFG_0001.json_body(
+                "Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints",
+                "Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints",
+                None,
+            ))
             .unwrap_or_default(),
             cors_origin.as_deref(),
         ));
