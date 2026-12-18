@@ -1131,3 +1131,135 @@ async fn test_e2e_multi_database_strict_rest_and_admin_http_isolation() {
     assert!(adm_metrics.contains("spectrapg_pool_queries_total{database=\"db_a\"}"));
     assert!(adm_metrics.contains("spectrapg_pool_queries_total{database=\"db_b\"}"));
 }
+
+#[tokio::test]
+async fn test_spectraconsole_discovery_quarantine_and_correlate_api() {
+    use spectrapg_server::{AdminSection, handle_admin_request_routed_with_config};
+
+    let obs = ObservabilityEngine::new(ObserveConfig::default());
+    obs.register_external_operation(
+        "0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b",
+        "GetOrderDetails",
+        "SpectraGQL",
+        vec!["ord_555".to_string()],
+    );
+
+    let router = Arc::new(PoolRouter::new(vec!["spectrapg".to_string()]));
+    let pool = TransactionPool::new(
+        PoolConfig {
+            upstream_database: "app_db".to_string(),
+            ..Default::default()
+        },
+        obs.clone(),
+    );
+    router.register_pool("app_db".to_string(), pool);
+
+    let obs_reg = ObserveRegistry::new();
+    obs_reg.insert("app_db".to_string(), obs);
+    let cat_reg = CatalogRegistry::new();
+    cat_reg.insert("app_db".to_string(), CatalogCache::default());
+
+    let admin_cfg = Arc::new(AdminSection {
+        enable_ui: false,
+        admin_token: "test-console-secret".to_string(),
+        ..Default::default()
+    });
+
+    async fn send_req(
+        router: Arc<PoolRouter>,
+        obs_reg: ObserveRegistry,
+        cat_reg: CatalogRegistry,
+        admin_cfg: Arc<AdminSection>,
+        raw_http: &str,
+    ) -> String {
+        let (mut client_io, server_io) = tokio::io::duplex(65_536);
+        tokio::spawn(async move {
+            let io = hyper_util::rt::TokioIo::new(server_io);
+            let svc = hyper::service::service_fn(move |req| {
+                handle_admin_request_routed_with_config(
+                    req,
+                    router.clone(),
+                    obs_reg.clone(),
+                    cat_reg.clone(),
+                    admin_cfg.clone(),
+                )
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .await;
+        });
+        client_io.write_all(raw_http.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        client_io.read_to_string(&mut resp).await.unwrap();
+        resp
+    }
+
+    // 1. Primary SpectraConsole discovery alias works without auth token
+    let status_resp = send_req(
+        router.clone(),
+        obs_reg.clone(),
+        cat_reg.clone(),
+        admin_cfg.clone(),
+        "GET /admin/api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(status_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(status_resp.contains("\"service\":\"spectrapg\""));
+    assert!(status_resp.contains("\"api_prefix\":\"/api/v1\""));
+    assert!(status_resp.contains("\"auth_required\":true"));
+    assert!(status_resp.contains("\"databases\":[\"app_db\"]"));
+
+    // 2. Embedded UI quarantine returns 404 JSON for /admin, /dashboard, /ui without requiring auth
+    for ui_path in ["/admin", "/dashboard", "/ui"] {
+        let req = format!(
+            "GET {ui_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        );
+        let resp = send_req(
+            router.clone(),
+            obs_reg.clone(),
+            cat_reg.clone(),
+            admin_cfg.clone(),
+            &req,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 404 Not Found"),
+            "Expected 404 for {ui_path}, got: {resp}"
+        );
+        assert!(resp.contains("enable_ui = false"));
+    }
+
+    // 3. Correlate API enforces Bearer auth + explicit ?db=<name> isolation
+    let unauth = send_req(
+        router.clone(),
+        obs_reg.clone(),
+        cat_reg.clone(),
+        admin_cfg.clone(),
+        "GET /api/v1/correlate?db=app_db HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    let unscoped = send_req(
+        router.clone(),
+        obs_reg.clone(),
+        cat_reg.clone(),
+        admin_cfg.clone(),
+        "GET /api/v1/correlate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-console-secret\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(unscoped.starts_with("HTTP/1.1 400 Bad Request"));
+
+    let corr_ok = send_req(
+        router,
+        obs_reg,
+        cat_reg,
+        admin_cfg,
+        "GET /api/v1/correlate?db=app_db HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-console-secret\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(corr_ok.starts_with("HTTP/1.1 200 OK"));
+    assert!(corr_ok.contains("\"active_operations_count\":1"));
+    assert!(corr_ok.contains("GetOrderDetails"));
+    assert!(corr_ok.contains("0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b"));
+}

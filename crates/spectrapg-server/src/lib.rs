@@ -824,6 +824,7 @@ fn parse_query_filter(query: Option<&str>) -> QueryFilter {
                 }
             }
             "statement_hash" | "hash" => f.statement_hash = Some(v),
+            "trace_id" => f.trace_id = Some(v),
             "client_id" => {
                 if let Ok(id) = v.parse::<u64>() {
                     f.client_id = Some(id);
@@ -908,10 +909,13 @@ pub async fn handle_admin_request_with_config(
         (method.clone(), path.as_str()),
         (Method::GET, "/")
             | (Method::GET, "/ui")
+            | (Method::GET, "/admin")
+            | (Method::GET, "/dashboard")
             | (Method::GET, "/favicon.svg")
             | (Method::GET, "/favicon.ico")
             | (Method::GET, "/healthz")
             | (Method::GET, "/api/v1/status")
+            | (Method::GET, "/admin/api/v1/status")
     ) || (method == Method::GET && path == "/metrics" && !admin_cfg.require_auth_for_metrics);
 
     if !is_public_route && !verify_admin_token(&req, &admin_cfg.admin_token) {
@@ -926,7 +930,10 @@ pub async fn handle_admin_request_with_config(
     }
 
     match (method, path.as_str()) {
-        (Method::GET, "/") | (Method::GET, "/ui") => Ok(admin_ui::handle_dashboard(admin_cfg.enable_ui)),
+        (Method::GET, "/")
+        | (Method::GET, "/ui")
+        | (Method::GET, "/admin")
+        | (Method::GET, "/dashboard") => Ok(admin_ui::handle_dashboard(admin_cfg.enable_ui)),
 
         (Method::GET, "/favicon.svg") | (Method::GET, "/favicon.ico") => {
             Ok(admin_ui::handle_favicon())
@@ -946,7 +953,7 @@ pub async fn handle_admin_request_with_config(
             Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
-        (Method::GET, "/api/v1/status") => {
+        (Method::GET, "/api/v1/status") | (Method::GET, "/admin/api/v1/status") => {
             let snap = pool.metrics_snapshot();
             let body = serde_json::to_vec(&json!({
                 "service": "spectrapg",
@@ -968,11 +975,7 @@ pub async fn handle_admin_request_with_config(
         (Method::GET, "/metrics") => {
             let snap = pool.metrics_snapshot();
             let prom = observe.render_prometheus_metrics(snap.active_backends, snap.idle_backends);
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "text/plain; version=0.0.4")
-                .body(Full::new(Bytes::from(prom)))
-                .unwrap())
+            Ok(text_resp(StatusCode::OK, "text/plain; version=0.0.4", prom))
         }
 
         (Method::GET, "/api/v1/pools") => {
@@ -1230,6 +1233,13 @@ pub async fn handle_admin_request_with_config(
             Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
+        (Method::GET, "/api/v1/correlate") | (Method::GET, "/api/v1/correlate/operations") => {
+            let db_name = pool.metrics_snapshot().database;
+            let overview = observe.correlation_overview(Some(&db_name));
+            let body = serde_json::to_vec(&overview).unwrap_or_default();
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+        }
+
         (Method::POST, "/api/v1/correlate/operations") => {
             let body_bytes = match req.into_body().collect().await {
                 Ok(c) => c.to_bytes(),
@@ -1286,6 +1296,18 @@ fn resolve_cors_origin(req_origin: Option<&str>, allowed: &[String]) -> Option<S
     }
 }
 
+fn text_resp(status: StatusCode, content_type: &str, body: String) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .body(Full::new(Bytes::from(body)))
+        .unwrap_or_else(|_| {
+            let mut resp = Response::new(Full::new(Bytes::new()));
+            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            resp
+        })
+}
+
 fn json_resp_cors(
     status: StatusCode,
     body: Vec<u8>,
@@ -1304,7 +1326,11 @@ fn json_resp_cors(
             )
             .header("vary", "Origin");
     }
-    builder.body(Full::new(Bytes::from(body))).unwrap()
+    builder.body(Full::new(Bytes::from(body))).unwrap_or_else(|_| {
+        let mut resp = Response::new(Full::new(Bytes::new()));
+        *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        resp
+    })
 }
 
 fn cors_preflight_resp(cors_origin: Option<&str>) -> Response<Full<Bytes>> {
@@ -1320,7 +1346,11 @@ fn cors_preflight_resp(cors_origin: Option<&str>) -> Response<Full<Bytes>> {
             .header("access-control-max-age", "86400")
             .header("vary", "Origin");
     }
-    builder.body(Full::new(Bytes::new())).unwrap()
+    builder.body(Full::new(Bytes::new())).unwrap_or_else(|_| {
+        let mut resp = Response::new(Full::new(Bytes::new()));
+        *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        resp
+    })
 }
 
 fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
@@ -1381,10 +1411,13 @@ pub async fn handle_admin_request_routed_with_config(
         (method.clone(), path.as_str()),
         (Method::GET, "/")
             | (Method::GET, "/ui")
+            | (Method::GET, "/admin")
+            | (Method::GET, "/dashboard")
             | (Method::GET, "/favicon.svg")
             | (Method::GET, "/favicon.ico")
             | (Method::GET, "/healthz")
             | (Method::GET, "/api/v1/status")
+            | (Method::GET, "/admin/api/v1/status")
     ) || (method == Method::GET && path == "/metrics" && !admin_cfg.require_auth_for_metrics);
 
     if !is_public_route && !verify_admin_token(&req, &admin_cfg.admin_token) {
@@ -1399,7 +1432,10 @@ pub async fn handle_admin_request_routed_with_config(
     }
 
     match (method, path.as_str()) {
-        (Method::GET, "/") | (Method::GET, "/ui") => Ok(admin_ui::handle_dashboard(admin_cfg.enable_ui)),
+        (Method::GET, "/")
+        | (Method::GET, "/ui")
+        | (Method::GET, "/admin")
+        | (Method::GET, "/dashboard") => Ok(admin_ui::handle_dashboard(admin_cfg.enable_ui)),
 
         (Method::GET, "/favicon.svg") | (Method::GET, "/favicon.ico") => {
             Ok(admin_ui::handle_favicon())
@@ -1433,7 +1469,7 @@ pub async fn handle_admin_request_routed_with_config(
             Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
-        (Method::GET, "/api/v1/status") => {
+        (Method::GET, "/api/v1/status") | (Method::GET, "/admin/api/v1/status") => {
             let dbs = router.database_names();
             let body = serde_json::to_vec(&json!({
                 "service": "spectrapg",
@@ -1466,11 +1502,7 @@ pub async fn handle_admin_request_routed_with_config(
                 })
                 .collect();
             let prom = observe_registry.render_prometheus_metrics_multi(&pool_stats);
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "text/plain; version=0.0.4")
-                .body(Full::new(Bytes::from(prom)))
-                .unwrap())
+            Ok(text_resp(StatusCode::OK, "text/plain; version=0.0.4", prom))
         }
 
         (Method::GET, "/api/v1/pools") => {
@@ -1680,7 +1712,9 @@ pub async fn handle_admin_request_routed_with_config(
         | (Method::GET, "/api/v1/alerts/idle-in-tx")
         | (Method::GET, "/api/v1/alerts/bloat")
         | (Method::GET, "/api/v1/errors")
-        | (Method::GET, "/api/v1/explain-candidates") => {
+        | (Method::GET, "/api/v1/explain-candidates")
+        | (Method::GET, "/api/v1/correlate")
+        | (Method::GET, "/api/v1/correlate/operations") => {
             let Some(db_name) = query_db else {
                 return Ok(json_resp_cors(
                     StatusCode::BAD_REQUEST,
@@ -1721,6 +1755,9 @@ pub async fn handle_admin_request_routed_with_config(
                 }
                 "/api/v1/explain-candidates" => {
                     serde_json::to_vec(&observe.diagnostics_summary(0).shadow_explain_candidates)
+                }
+                "/api/v1/correlate" | "/api/v1/correlate/operations" => {
+                    serde_json::to_vec(&observe.correlation_overview(Some(&db_name)))
                 }
                 _ => Ok(Vec::new()),
             }
@@ -2216,7 +2253,7 @@ url = "postgresql://postgres:postgres@127.0.0.1:5432/spectrapg"
         assert_eq!(ui_enabled.status(), StatusCode::OK);
 
         let filter = parse_query_filter(Some(
-            "db=shop&q=alice%40example.com&app=web+api&user=app_rw&verb=SELECT&min_ms=12.5&errors_only=true&cache=miss&tx_id=42&limit=50",
+            "db=shop&q=alice%40example.com&app=web+api&user=app_rw&verb=SELECT&min_ms=12.5&errors_only=true&cache=miss&tx_id=42&trace_id=0195a0b1-c2d3&limit=50",
         ));
         assert_eq!(filter.q.as_deref(), Some("alice@example.com"));
         assert_eq!(filter.app.as_deref(), Some("web api"));
@@ -2226,6 +2263,7 @@ url = "postgresql://postgres:postgres@127.0.0.1:5432/spectrapg"
         assert!(filter.errors_only);
         assert_eq!(filter.cache_hit, Some(false));
         assert_eq!(filter.tx_id, Some(42));
+        assert_eq!(filter.trace_id.as_deref(), Some("0195a0b1-c2d3"));
         assert_eq!(filter.limit, 50);
     }
 

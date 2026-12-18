@@ -12,33 +12,48 @@ use serde_json::json;
 pub const ADMIN_DASHBOARD_HTML: &str = include_str!("../assets/admin.html");
 pub const FAVICON_SVG: &str = include_str!("../../../assets/favicon.svg");
 
+fn build_response(status: StatusCode, content_type: &str, cache_control: Option<&str>, body: Bytes) -> Response<Full<Bytes>> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", content_type);
+    if let Some(cc) = cache_control {
+        builder = builder.header("cache-control", cc);
+    }
+    builder.body(Full::new(body)).unwrap_or_else(|_| {
+        let mut resp = Response::new(Full::new(Bytes::new()));
+        *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        resp
+    })
+}
+
 pub fn handle_dashboard(enable_ui: bool) -> Response<Full<Bytes>> {
     if enable_ui {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/html; charset=utf-8")
-            .header("cache-control", "no-cache")
-            .body(Full::new(Bytes::from_static(ADMIN_DASHBOARD_HTML.as_bytes())))
-            .unwrap()
+        build_response(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            Some("no-cache"),
+            Bytes::from_static(ADMIN_DASHBOARD_HTML.as_bytes()),
+        )
     } else {
         let body = serde_json::to_vec(&json!({
             "error": "Not Found",
             "message": "Embedded Admin UI is disabled (admin.enable_ui = false)"
         }))
         .unwrap_or_default();
-        Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(body)))
-            .unwrap()
+        build_response(
+            StatusCode::NOT_FOUND,
+            "application/json",
+            None,
+            Bytes::from(body),
+        )
     }
 }
 
 pub fn handle_favicon() -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "image/svg+xml")
-        .header("cache-control", "public, max-age=86400")
-        .body(Full::new(Bytes::from_static(FAVICON_SVG.as_bytes())))
-        .unwrap()
+    build_response(
+        StatusCode::OK,
+        "image/svg+xml",
+        Some("public, max-age=86400"),
+        Bytes::from_static(FAVICON_SVG.as_bytes()),
+    )
 }

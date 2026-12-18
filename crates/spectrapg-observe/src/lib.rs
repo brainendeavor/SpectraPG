@@ -351,6 +351,59 @@ pub struct ExternalOperationContext {
     pub scalar_values: HashSet<String>,
 }
 
+/// Breakdown of correlated buffered queries by match mechanism.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CorrelationMethodCounts {
+    pub causal_value_fingerprint: usize,
+    pub sqlcommenter_tag: usize,
+    pub set_local_tag: usize,
+    pub other: usize,
+}
+
+/// Per-trace SQL execution rollup surfaced by `GET /api/v1/correlate`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorrelatedTraceSummary {
+    pub trace_id: String,
+    pub operation_name: String,
+    pub service: String,
+    pub match_methods: Vec<String>,
+    pub query_count: usize,
+    pub error_count: usize,
+    pub slow_count: usize,
+    pub total_duration_us: u64,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
+    pub scalar_count: usize,
+    pub active: bool,
+}
+
+/// Privacy-safe summary of a registered external operation in the 512-entry causal fingerprint window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveExternalOperationSummary {
+    pub trace_id: String,
+    pub operation_name: String,
+    pub service: String,
+    pub started_at_ms: u64,
+    pub scalar_count: usize,
+    pub scalar_preview: Vec<String>,
+    pub matched_queries: usize,
+}
+
+/// Rich causal correlation snapshot returned by `GET /api/v1/correlate`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorrelationOverview {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    pub total_buffered_queries: usize,
+    pub correlated_queries: usize,
+    pub correlation_rate_pct: f64,
+    pub active_operations_count: usize,
+    pub max_active_operations: usize,
+    pub by_method: CorrelationMethodCounts,
+    pub traces: Vec<CorrelatedTraceSummary>,
+    pub active_operations: Vec<ActiveExternalOperationSummary>,
+}
+
 /// Standalone N+1 Query Burst Alert.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NPlusOneAlert {
@@ -480,6 +533,7 @@ pub struct QueryFilter {
     pub cache_hit: Option<bool>,
     pub tx_id: Option<u64>,
     pub statement_hash: Option<String>,
+    pub trace_id: Option<String>,
     pub client_id: Option<u64>,
     pub exclude_admin: bool,
     pub before_id: Option<u64>,
@@ -500,6 +554,7 @@ impl Default for QueryFilter {
             cache_hit: None,
             tx_id: None,
             statement_hash: None,
+            trace_id: None,
             client_id: None,
             exclude_admin: true,
             before_id: None,
@@ -1440,6 +1495,11 @@ impl ObservabilityEngine {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let trace_filter = filter
+            .trace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         let limit = filter.limit.clamp(1, 1000);
         let mut matched_count = 0usize;
@@ -1471,6 +1531,16 @@ impl ObservabilityEngine {
             }
             if let Some(hash) = hash_filter {
                 if q.statement_hash != hash {
+                    continue;
+                }
+            }
+            if let Some(trace_id) = trace_filter {
+                let matched_trace = q
+                    .correlation
+                    .as_ref()
+                    .map(|c| c.trace_id.as_str() == trace_id)
+                    .unwrap_or(false);
+                if !matched_trace {
                     continue;
                 }
             }
@@ -1591,6 +1661,173 @@ impl ObservabilityEngine {
             distinct_apps,
             distinct_users,
             slow_query_ms: self.config.slow_query_ms,
+        }
+    }
+
+    /// Returns a rich causal correlation overview across buffered queries and active registered operations.
+    pub fn correlation_overview(&self, database: Option<&str>) -> CorrelationOverview {
+        let st = self.state.read();
+        let active_param_mode = self.param_capture_mode();
+        let show_scalars = matches!(
+            active_param_mode,
+            ParamCaptureMode::Safe | ParamCaptureMode::Raw
+        );
+
+        let mut total_buffered_queries = 0usize;
+        let mut correlated_queries = 0usize;
+        let mut by_method = CorrelationMethodCounts::default();
+
+        // Accumulate per-trace SQL rollups keyed by trace_id
+        struct TraceAcc {
+            trace_id: String,
+            operation_name: String,
+            service: String,
+            methods: std::collections::BTreeSet<String>,
+            query_count: usize,
+            error_count: usize,
+            slow_count: usize,
+            total_duration_us: u64,
+            first_seen_ms: u64,
+            last_seen_ms: u64,
+            scalar_count: usize,
+            active: bool,
+        }
+        let mut trace_map: HashMap<String, TraceAcc> = HashMap::new();
+
+        for q in &st.queries {
+            if q.application_name == "spectrapg-admin-runner" {
+                continue;
+            }
+            total_buffered_queries += 1;
+            if let Some(ref corr) = q.correlation {
+                correlated_queries += 1;
+                match corr.match_method.as_str() {
+                    "causal_value_fingerprint" => by_method.causal_value_fingerprint += 1,
+                    "sqlcommenter_tag" => by_method.sqlcommenter_tag += 1,
+                    "set_local_tag" => by_method.set_local_tag += 1,
+                    _ => by_method.other += 1,
+                }
+                let entry = trace_map
+                    .entry(corr.trace_id.clone())
+                    .or_insert_with(|| TraceAcc {
+                        trace_id: corr.trace_id.clone(),
+                        operation_name: corr.operation_name.clone(),
+                        service: corr.service.clone(),
+                        methods: std::collections::BTreeSet::new(),
+                        query_count: 0,
+                        error_count: 0,
+                        slow_count: 0,
+                        total_duration_us: 0,
+                        first_seen_ms: q.timestamp_ms,
+                        last_seen_ms: q.timestamp_ms,
+                        scalar_count: 0,
+                        active: false,
+                    });
+                entry.methods.insert(corr.match_method.clone());
+                entry.query_count += 1;
+                if q.error.is_some() {
+                    entry.error_count += 1;
+                }
+                if q.is_slow {
+                    entry.slow_count += 1;
+                }
+                entry.total_duration_us = entry.total_duration_us.saturating_add(q.duration_us);
+                if q.timestamp_ms < entry.first_seen_ms {
+                    entry.first_seen_ms = q.timestamp_ms;
+                }
+                if q.timestamp_ms > entry.last_seen_ms {
+                    entry.last_seen_ms = q.timestamp_ms;
+                }
+            }
+        }
+
+        let mut active_operations = Vec::with_capacity(st.external_operations.len());
+        for op in st.external_operations.iter().rev() {
+            let scalar_count = op.scalar_values.len();
+            let scalar_preview = if show_scalars {
+                let mut vals: Vec<String> = op.scalar_values.iter().cloned().collect();
+                vals.sort();
+                vals.truncate(8);
+                vals
+            } else {
+                Vec::new()
+            };
+
+            let entry = trace_map
+                .entry(op.trace_id.clone())
+                .or_insert_with(|| TraceAcc {
+                    trace_id: op.trace_id.clone(),
+                    operation_name: op.operation_name.clone(),
+                    service: op.service.clone(),
+                    methods: std::collections::BTreeSet::new(),
+                    query_count: 0,
+                    error_count: 0,
+                    slow_count: 0,
+                    total_duration_us: 0,
+                    first_seen_ms: op.started_at_ms,
+                    last_seen_ms: op.started_at_ms,
+                    scalar_count,
+                    active: true,
+                });
+            entry.active = true;
+            entry.scalar_count = entry.scalar_count.max(scalar_count);
+            if op.started_at_ms > entry.last_seen_ms {
+                entry.last_seen_ms = op.started_at_ms;
+            }
+            if entry.first_seen_ms == 0 || op.started_at_ms < entry.first_seen_ms {
+                entry.first_seen_ms = op.started_at_ms;
+            }
+
+            active_operations.push(ActiveExternalOperationSummary {
+                trace_id: op.trace_id.clone(),
+                operation_name: op.operation_name.clone(),
+                service: op.service.clone(),
+                started_at_ms: op.started_at_ms,
+                scalar_count,
+                scalar_preview,
+                matched_queries: entry.query_count,
+            });
+        }
+
+        let mut traces: Vec<CorrelatedTraceSummary> = trace_map
+            .into_values()
+            .map(|acc| CorrelatedTraceSummary {
+                trace_id: acc.trace_id,
+                operation_name: acc.operation_name,
+                service: acc.service,
+                match_methods: acc.methods.into_iter().collect(),
+                query_count: acc.query_count,
+                error_count: acc.error_count,
+                slow_count: acc.slow_count,
+                total_duration_us: acc.total_duration_us,
+                first_seen_ms: acc.first_seen_ms,
+                last_seen_ms: acc.last_seen_ms,
+                scalar_count: acc.scalar_count,
+                active: acc.active,
+            })
+            .collect();
+        traces.sort_by(|a, b| {
+            b.last_seen_ms
+                .cmp(&a.last_seen_ms)
+                .then_with(|| b.query_count.cmp(&a.query_count))
+        });
+
+        let correlation_rate_pct = if total_buffered_queries > 0 {
+            ((correlated_queries as f64 / total_buffered_queries as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+
+        CorrelationOverview {
+            database: database.map(|s| s.to_string()),
+            total_buffered_queries,
+            correlated_queries,
+            correlation_rate_pct,
+            active_operations_count: st.external_operations.len(),
+            max_active_operations: 512,
+            by_method,
+            traces,
+            active_operations,
         }
     }
 
@@ -2756,5 +2993,61 @@ mod tests {
         });
         assert_eq!(filtered.matched_count, 1);
         assert_eq!(filtered.items[0].statement_hash, "H_U2");
+    }
+
+    #[test]
+    fn test_trace_id_filter_and_correlation_overview() {
+        let engine = ObservabilityEngine::new(ObserveConfig::default());
+        engine.register_external_operation(
+            "0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b",
+            "GetOrderDetails",
+            "SpectraGQL",
+            vec!["ord_991".to_string()],
+        );
+
+        let mut q1 = base_event(1, None, "H_C1", "SELECT * FROM orders WHERE id = $1");
+        q1.param_oids = vec![25];
+        q1.param_formats = vec![0];
+        q1.raw_params = vec![Some(Bytes::from_static(b"ord_991"))];
+        q1.duration_us = 1_500;
+        engine.record_wire_event(q1);
+
+        let mut q2 = base_event(
+            2,
+            None,
+            "H_C2",
+            "/* traceparent='trace-tag-42', operation='ListUsers' */ SELECT * FROM users",
+        );
+        q2.duration_us = 500;
+        engine.record_wire_event(q2);
+
+        let q3 = base_event(3, None, "H_UNCORR", "SELECT count(*) FROM metrics");
+        engine.record_wire_event(q3);
+
+        // Filter query_stream by trace_id
+        let trace_page = engine.query_stream(&QueryFilter {
+            trace_id: Some("0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(trace_page.matched_count, 1);
+        assert_eq!(trace_page.items[0].statement_hash, "H_C1");
+
+        // Correlation overview rolls up KPIs, methods, traces, and active operations
+        let overview = engine.correlation_overview(Some("app_db"));
+        assert_eq!(overview.database.as_deref(), Some("app_db"));
+        assert_eq!(overview.total_buffered_queries, 3);
+        assert_eq!(overview.correlated_queries, 2);
+        assert_eq!(overview.by_method.causal_value_fingerprint, 1);
+        assert_eq!(overview.by_method.sqlcommenter_tag, 1);
+        assert_eq!(overview.active_operations_count, 1);
+        assert_eq!(overview.traces.len(), 2);
+        assert_eq!(overview.active_operations[0].matched_queries, 1);
+        assert_eq!(overview.active_operations[0].scalar_preview, vec!["ord_991"]);
+
+        // Privacy check: Redacted mode omits scalar_preview
+        let _ = engine.set_param_capture_mode(ParamCaptureMode::Redacted, None);
+        let redacted = engine.correlation_overview(Some("app_db"));
+        assert!(redacted.active_operations[0].scalar_preview.is_empty());
+        assert_eq!(redacted.active_operations[0].scalar_count, 1);
     }
 }

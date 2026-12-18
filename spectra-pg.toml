@@ -11,6 +11,20 @@ admin_addr = "0.0.0.0:6433"
 rest_addr = "0.0.0.0:3000"
 enable_rest = true
 
+[admin]
+# Set to false when deploying behind SpectraConsole (quarantines /, /ui, /admin, /dashboard to 404 JSON)
+enable_ui = true
+# Enable the guarded SQL Runner (`POST /api/v1/query`, read-only by default)
+enable_sql_runner = true
+# Explicitly allow write statements in the SQL Runner (keep false in production)
+allow_write_queries = false
+max_query_rows = 500
+query_timeout_ms = 5000
+# Supply via SPECTRA_PG_ADMIN_TOKEN env var in production (never commit secrets)
+admin_token = ""
+cors_allowed_origins = []
+require_auth_for_metrics = false
+
 [upstream]
 # Target PostgreSQL connection URL (used when [databases] is not configured)
 url = "postgresql://postgres:postgres@127.0.0.1:5432/postgres"
