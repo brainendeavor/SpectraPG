@@ -1410,17 +1410,25 @@ impl ObservabilityEngine {
 
     pub fn diagnostics_summary(&self, max_recent_queries: usize) -> DiagnosticsSummary {
         let st = self.state.read();
+        let active_mode = self.capture_mode();
+        let revert_at_ms = self.capture_mode_revert_at_ms();
+        let active_param_mode = self.param_capture_mode();
+        let param_revert_at_ms = self.param_capture_mode_revert_at_ms();
         let recent_queries = st
             .queries
             .iter()
             .rev()
             .take(max_recent_queries)
             .cloned()
+            .map(|rec| {
+                project_query_record_for_mode(
+                    rec,
+                    active_param_mode,
+                    self.config.max_params_per_query,
+                    self.config.max_param_bytes,
+                )
+            })
             .collect();
-        let active_mode = self.capture_mode();
-        let revert_at_ms = self.capture_mode_revert_at_ms();
-        let active_param_mode = self.param_capture_mode();
-        let param_revert_at_ms = self.param_capture_mode_revert_at_ms();
         DiagnosticsSummary {
             total_queries: self.total_queries.load(Ordering::Relaxed),
             total_errors: self.total_errors.load(Ordering::Relaxed),
@@ -1504,6 +1512,11 @@ impl ObservabilityEngine {
         let limit = filter.limit.clamp(1, 1000);
         let mut matched_count = 0usize;
         let mut items = Vec::with_capacity(limit.min(total_buffered));
+
+        let active_mode = self.capture_mode();
+        let revert_at_ms = self.capture_mode_revert_at_ms();
+        let active_param_mode = self.param_capture_mode();
+        let param_revert_at_ms = self.param_capture_mode_revert_at_ms();
 
         for q in st.queries.iter().rev() {
             if filter.exclude_admin && q.application_name == "spectrapg-admin-runner" {
@@ -1626,8 +1639,16 @@ impl ObservabilityEngine {
 
             matched_count += 1;
             if items.len() < limit {
-                let mut cloned = q.clone();
-                if cloned.reconstructed_sql.is_none() && !cloned.params_redacted {
+                let mut cloned = project_query_record_for_mode(
+                    q.clone(),
+                    active_param_mode,
+                    self.config.max_params_per_query,
+                    self.config.max_param_bytes,
+                );
+                if cloned.reconstructed_sql.is_none()
+                    && !cloned.params_redacted
+                    && matches!(active_param_mode, ParamCaptureMode::Safe | ParamCaptureMode::Raw)
+                {
                     cloned.reconstructed_sql = if cloned.params.is_empty() {
                         Some(cloned.sql.clone())
                     } else {
@@ -1638,10 +1659,6 @@ impl ObservabilityEngine {
             }
         }
 
-        let active_mode = self.capture_mode();
-        let revert_at_ms = self.capture_mode_revert_at_ms();
-        let active_param_mode = self.param_capture_mode();
-        let param_revert_at_ms = self.param_capture_mode_revert_at_ms();
         QueryStreamPage {
             items,
             total_buffered,
@@ -2243,6 +2260,16 @@ fn is_sensitive_text_value(val: &str) -> bool {
     if trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 {
         return true;
     }
+    // Password hash prefixes (Argon2, bcrypt, scrypt, pbkdf2)
+    if trimmed.starts_with("$argon2")
+        || trimmed.starts_with("$2a$")
+        || trimmed.starts_with("$2b$")
+        || trimmed.starts_with("$2y$")
+        || trimmed.starts_with("$scrypt$")
+        || trimmed.starts_with("$pbkdf2")
+    {
+        return true;
+    }
     // Common secret/token prefixes
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("bearer ")
@@ -2283,8 +2310,87 @@ fn immediate_sql_lhs(sql: &str, pos: usize) -> &str {
     &window[cut..]
 }
 
+/// Checks if `INSERT INTO <table> (<col1>, <col2>, ...) VALUES (<v1>, <v2>, ...)`
+/// binds `$<one_based_idx>` to a column whose name matches a sensitive keyword.
+fn is_param_sensitive_in_insert_columns(sql: &str, one_based_idx: usize) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    let Some(insert_pos) = lower.find("insert") else {
+        return false;
+    };
+    let rest = &sql[insert_pos..];
+    let rest_lower = &lower[insert_pos..];
+    let Some(values_pos) = rest_lower.find("values") else {
+        return false;
+    };
+    let before_values = &rest[..values_pos];
+    let Some(col_open) = before_values.find('(') else {
+        return false;
+    };
+    let Some(col_close) = before_values.rfind(')') else {
+        return false;
+    };
+    if col_close <= col_open {
+        return false;
+    }
+    let cols: Vec<&str> = before_values[col_open + 1..col_close]
+        .split(',')
+        .map(|s| s.trim().trim_matches('"'))
+        .collect();
+
+    let after_values = &rest[values_pos + "values".len()..];
+    let Some(val_open) = after_values.find('(') else {
+        return false;
+    };
+    // Find matching closing paren for the first VALUES tuple
+    let mut depth = 0usize;
+    let mut val_close = None;
+    for (i, ch) in after_values[val_open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    val_close = Some(val_open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(val_close) = val_close else {
+        return false;
+    };
+    let needle = format!("${}", one_based_idx);
+    let vals: Vec<&str> = after_values[val_open + 1..val_close]
+        .split(',')
+        .map(str::trim)
+        .collect();
+
+    for (idx, val_expr) in vals.iter().enumerate() {
+        if let Some(pos) = val_expr.find(&needle) {
+            let after = pos + needle.len();
+            let next_is_digit = val_expr
+                .as_bytes()
+                .get(after)
+                .map(|b| b.is_ascii_digit())
+                .unwrap_or(false);
+            if !next_is_digit {
+                if let Some(col_name) = cols.get(idx) {
+                    if contains_sensitive_keyword(col_name) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Checks if a `$N` placeholder (1-based) appears near a sensitive SQL column/identifier.
 fn is_param_index_sensitive_in_sql(sql: &str, one_based_idx: usize) -> bool {
+    if is_param_sensitive_in_insert_columns(sql, one_based_idx) {
+        return true;
+    }
     let needle = format!("${}", one_based_idx);
     let mut search_from = 0;
     while let Some(pos) = sql[search_from..].find(&needle) {
@@ -2349,6 +2455,54 @@ pub fn redact_sql_literals_safe(sql: &str) -> String {
         }
     }
     out
+}
+
+/// Retroactively applies `mode` to an already-buffered `QueryRecord` on read.
+///
+/// When an operator dials `param_capture_mode` to a stricter level (e.g., `raw -> safe`
+/// or `safe -> redacted`/`none`), previously captured queries in the ring buffer are
+/// immediately projected through the stricter filter instead of leaking older values.
+fn project_query_record_for_mode(
+    mut rec: RecordedQuery,
+    mode: ParamCaptureMode,
+    max_params: usize,
+    max_param_bytes: usize,
+) -> RecordedQuery {
+    match mode {
+        ParamCaptureMode::Raw => rec,
+        ParamCaptureMode::None => {
+            let had_params = !rec.params.is_empty();
+            rec.sql = redact_sql_literals(&rec.sql);
+            rec.params.clear();
+            rec.params_redacted = rec.params_redacted || had_params;
+            rec.reconstructed_sql = None;
+            rec
+        }
+        ParamCaptureMode::Redacted => {
+            rec.sql = redact_sql_literals(&rec.sql);
+            let (params, masked) =
+                sanitize_params(&rec.sql, &rec.params, mode, max_params, max_param_bytes);
+            rec.params = params;
+            rec.params_redacted = rec.params_redacted || masked;
+            rec.reconstructed_sql = None;
+            rec
+        }
+        ParamCaptureMode::Safe => {
+            rec.sql = redact_sql_literals_safe(&rec.sql);
+            let (params, masked) =
+                sanitize_params(&rec.sql, &rec.params, mode, max_params, max_param_bytes);
+            rec.params = params;
+            rec.params_redacted = rec.params_redacted || masked;
+            if rec.reconstructed_sql.is_some() {
+                rec.reconstructed_sql = if rec.params.is_empty() {
+                    Some(rec.sql.clone())
+                } else {
+                    Some(reconstruct_sql_with_params(&rec.sql, &rec.params))
+                };
+            }
+            rec
+        }
+    }
 }
 
 fn sanitize_params(
@@ -2868,6 +3022,76 @@ mod tests {
             engine.param_capture_mode_at(2_120_000),
             ParamCaptureMode::Redacted
         );
+    }
+
+    #[test]
+    fn test_insert_column_mapping_and_retroactive_stricter_read_projection() {
+        let engine = ObservabilityEngine::new(ObserveConfig {
+            param_capture_mode: ParamCaptureMode::Raw,
+            max_param_capture_mode: ParamCaptureMode::Raw,
+            ..Default::default()
+        });
+
+        let mut ev = base_event(
+            100,
+            None,
+            "H_AUTH_INS",
+            "INSERT INTO auth_users (id, email, password_hash, status) VALUES ($1, $2, $3, $4)",
+        );
+        ev.param_oids = vec![OID_INT8, OID_TEXT, OID_TEXT, OID_TEXT];
+        ev.raw_params = vec![
+            Some(Bytes::from_static(b"42")),
+            Some(Bytes::from_static(b"alice@example.com")),
+            // Short 16-byte password / hash that would NOT trigger the >64B length heuristic
+            Some(Bytes::from_static(b"short-pw-secret!")),
+            Some(Bytes::from_static(b"active")),
+        ];
+        engine.record_wire_event(ev);
+
+        // In Raw mode, query_stream returns full raw values
+        let raw_page = engine.query_stream(&QueryFilter::default());
+        assert_eq!(raw_page.items.len(), 1);
+        assert_eq!(
+            raw_page.items[0].params[2],
+            DecodedValue::Text("short-pw-secret!".to_string())
+        );
+
+        // Dial down to Safe mode: already-recorded INSERT must retroactively mask password_hash ($3) & email ($2)
+        let _ = engine.set_param_capture_mode(ParamCaptureMode::Safe, None).unwrap();
+        let safe_page = engine.query_stream(&QueryFilter::default());
+        assert_eq!(safe_page.items[0].params[0], DecodedValue::Int(42));
+        assert_eq!(
+            safe_page.items[0].params[1],
+            DecodedValue::Text("[REDACTED:text]".to_string())
+        );
+        assert_eq!(
+            safe_page.items[0].params[2],
+            DecodedValue::Text("[REDACTED:sensitive]".to_string())
+        );
+        assert_eq!(
+            safe_page.items[0].params[3],
+            DecodedValue::Text("active".to_string())
+        );
+        assert!(safe_page.items[0].params_redacted);
+        if let Some(ref recon) = safe_page.items[0].reconstructed_sql {
+            assert!(!recon.contains("short-pw-secret!"));
+            assert!(!recon.contains("alice@example.com"));
+        }
+
+        // Dial down to Redacted mode: all params masked & reconstructed_sql omitted
+        let _ = engine.set_param_capture_mode(ParamCaptureMode::Redacted, None).unwrap();
+        let redacted_page = engine.query_stream(&QueryFilter::default());
+        assert!(redacted_page.items[0].reconstructed_sql.is_none());
+        assert_eq!(
+            redacted_page.items[0].params[0],
+            DecodedValue::Text("[REDACTED:int]".to_string())
+        );
+
+        // Dial down to None mode: params cleared completely
+        let _ = engine.set_param_capture_mode(ParamCaptureMode::None, None).unwrap();
+        let none_page = engine.query_stream(&QueryFilter::default());
+        assert!(none_page.items[0].params.is_empty());
+        assert!(none_page.items[0].reconstructed_sql.is_none());
     }
 
     #[test]
