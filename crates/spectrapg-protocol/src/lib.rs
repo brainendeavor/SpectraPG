@@ -19,8 +19,9 @@ pub use frame::{
     encode_ssl_rejection, encode_sync_frame, encode_text_result_set, rewrite_bind_frame_stmt,
 };
 pub use hash::{
-    SessionCommand, classify_sql_command, compute_statement_hash, compute_statement_hash_scoped,
-    extract_optional_trace_tags, normalize_sql,
+    SessionCommand, canonicalize_trace_id, classify_sql_command, compute_statement_hash,
+    compute_statement_hash_scoped, extract_optional_trace_tags, extract_set_config_local,
+    normalize_sql,
 };
 
 #[cfg(test)]
@@ -206,5 +207,45 @@ mod tests {
         assert_eq!(final_frame[0], b'p');
         let final_body = std::str::from_utf8(&final_frame[5..]).unwrap();
         assert!(final_body.starts_with("c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p="));
+    }
+
+    #[test]
+    fn test_canonicalize_trace_id_and_set_config_local() {
+        assert_eq!(
+            canonicalize_trace_id("00-0195a0b1c2d37e4f8a9b0c1d2e3f4a5b-8a9b0c1d2e3f4a5b-01"),
+            "0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b"
+        );
+        assert_eq!(
+            canonicalize_trace_id("0195A0B1C2D37E4F8A9B0C1D2E3F4A5B"),
+            "0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b"
+        );
+        assert_eq!(
+            canonicalize_trace_id("0195A0B1-C2D3-7E4F-8A9B-0C1D2E3F4A5B"),
+            "0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b"
+        );
+        assert_eq!(canonicalize_trace_id("trace-custom-42"), "trace-custom-42");
+
+        // Transaction-local parameterized set_config
+        let params = vec![DecodedValue::Text(
+            "0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b".to_string(),
+        )];
+        assert_eq!(
+            extract_set_config_local(
+                "SELECT set_config('request.spectra.trace_id', $1, true)",
+                &params
+            ),
+            Some((
+                "request.spectra.trace_id".to_string(),
+                "0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b".to_string()
+            ))
+        );
+        // Session-scoped set_config(..., false) must NOT match
+        assert_eq!(
+            extract_set_config_local(
+                "SELECT set_config('request.spectra.trace_id', $1, false)",
+                &params
+            ),
+            None
+        );
     }
 }

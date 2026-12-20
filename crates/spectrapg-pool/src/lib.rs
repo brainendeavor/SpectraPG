@@ -7,12 +7,12 @@ use spectrapg_observe::{ObservabilityEngine, WireTapEvent};
 use spectrapg_protocol::{
     BackendMessage, FieldDescription, FrontendMessage, PgWireError, ScramSha256Client,
     SessionCommand, StartupPacket, TxState, WireFrame, classify_sql_command,
-    compute_pg_md5_password, compute_statement_hash, compute_statement_hash_scoped, encode_auth_ok,
-    encode_backend_key_data,
-    encode_close_complete, encode_close_frame, encode_command_complete, encode_describe_frame,
-    encode_error_response, encode_parameter_status, encode_parse_complete, encode_parse_frame,
-    encode_password_message, encode_ready_for_query, encode_simple_query_frame,
-    encode_ssl_rejection, encode_sync_frame, encode_text_result_set, rewrite_bind_frame_stmt,
+    compute_pg_md5_password, compute_statement_hash, compute_statement_hash_scoped,
+    decode_bind_params, encode_auth_ok, encode_backend_key_data, encode_close_complete,
+    encode_close_frame, encode_command_complete, encode_describe_frame, encode_error_response,
+    encode_parameter_status, encode_parse_complete, encode_parse_frame, encode_password_message,
+    encode_ready_for_query, encode_simple_query_frame, encode_ssl_rejection, encode_sync_frame,
+    encode_text_result_set, extract_set_config_local, rewrite_bind_frame_stmt,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
@@ -1170,9 +1170,11 @@ impl TransactionPool {
                             }
                         }
 
-                        // Track SET LOCAL variables inside the current transaction for observability correlation
+                        // Track SET LOCAL / set_config(..., true) variables inside the current transaction for observability correlation
                         if let Some(SessionCommand::SetLocal { key, value }) = &cmd_class {
                             tx_local_tags.insert(key.clone(), value.clone());
+                        } else if let Some((key, value)) = extract_set_config_local(&sql, &[]) {
+                            tx_local_tags.insert(key, value);
                         }
 
                         // 3. Forward SimpleQuery to checked-out backend
@@ -1572,6 +1574,25 @@ impl TransactionPool {
                             pending_tap_meta.take()
                         {
                             self.total_queries.fetch_add(1, Ordering::Relaxed);
+                            // Track transaction-local SET LOCAL / set_config(..., true) issued over Extended Query
+                            if maybe_error.is_none() {
+                                if let Some(SessionCommand::SetLocal { key, value }) =
+                                    classify_sql_command(&def.sql)
+                                {
+                                    tx_local_tags.insert(key, value);
+                                } else if def.sql.to_ascii_lowercase().contains("set_config(") {
+                                    let decoded = decode_bind_params(
+                                        &param_formats,
+                                        &raw_params,
+                                        &def.param_oids,
+                                    );
+                                    if let Some((key, value)) =
+                                        extract_set_config_local(&def.sql, &decoded)
+                                    {
+                                        tx_local_tags.insert(key, value);
+                                    }
+                                }
+                            }
                             let fields_for_tap = if !row_fields.is_empty() {
                                 row_fields
                             } else {

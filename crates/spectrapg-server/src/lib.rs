@@ -337,6 +337,11 @@ impl SpectraPgConfig {
                 cfg.observability.slow_query_ms = ms;
             }
         }
+        if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__CORRELATION_TTL_MS") {
+            if let Ok(ms) = v.parse::<u64>() {
+                cfg.observability.correlation_ttl_ms = ms;
+            }
+        }
         if let Some(v) = env_get("SPECTRA_PG__OBSERVABILITY__IGNORE_SQL_PREFIXES") {
             if v.eq_ignore_ascii_case("none") {
                 cfg.observability.ignore_sql_prefixes.clear();
@@ -663,6 +668,13 @@ struct RegisterOperationPayload {
     /// Target database name (required on routed multi-DB admin endpoint unless `?db=<name>` is passed).
     #[serde(default)]
     database: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RegisterOperationBatchPayload {
+    #[serde(default)]
+    database: Option<String>,
+    operations: Vec<RegisterOperationPayload>,
 }
 
 fn default_service_name() -> String {
@@ -1265,6 +1277,47 @@ pub async fn handle_admin_request_with_config(
                     Ok(json_resp_cors(
                         StatusCode::ACCEPTED,
                         serde_json::to_vec(&json!({ "registered": true })).unwrap_or_default(),
+                        cors_origin.as_deref(),
+                    ))
+                }
+                Err(e) => Ok(json_resp_cors(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                    cors_origin.as_deref(),
+                )),
+            }
+        }
+
+        (Method::POST, "/api/v1/correlate/operations/batch") => {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return Ok(json_resp_cors(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
+                    ));
+                }
+            };
+            match serde_json::from_slice::<RegisterOperationBatchPayload>(&body_bytes) {
+                Ok(batch) => {
+                    let mut registered = 0usize;
+                    for payload in batch.operations.into_iter().take(64) {
+                        observe.register_external_operation(
+                            payload.trace_id,
+                            payload.operation_name,
+                            payload.service,
+                            payload.scalar_values,
+                        );
+                        registered += 1;
+                    }
+                    Ok(json_resp_cors(
+                        StatusCode::ACCEPTED,
+                        serde_json::to_vec(&json!({
+                            "registered": registered,
+                            "skipped": 0
+                        }))
+                        .unwrap_or_default(),
                         cors_origin.as_deref(),
                     ))
                 }
@@ -1927,6 +1980,61 @@ pub async fn handle_admin_request_routed_with_config(
                         StatusCode::ACCEPTED,
                         serde_json::to_vec(&json!({ "registered": true, "database": db_name }))
                             .unwrap_or_default(),
+                        cors_origin.as_deref(),
+                    ))
+                }
+                Err(e) => Ok(json_resp_cors(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                    cors_origin.as_deref(),
+                )),
+            }
+        }
+
+        (Method::POST, "/api/v1/correlate/operations/batch") => {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return Ok(json_resp_cors(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                        cors_origin.as_deref(),
+                    ));
+                }
+            };
+            match serde_json::from_slice::<RegisterOperationBatchPayload>(&body_bytes) {
+                Ok(batch) => {
+                    let default_db = batch.database.filter(|d| !d.is_empty()).or(query_db);
+                    let mut registered = 0usize;
+                    let mut skipped = 0usize;
+                    for payload in batch.operations.into_iter().take(64) {
+                        let target_db = payload
+                            .database
+                            .filter(|d| !d.is_empty())
+                            .or_else(|| default_db.clone());
+                        let Some(db_name) = target_db else {
+                            skipped += 1;
+                            continue;
+                        };
+                        let Some(observe) = observe_registry.get(&db_name) else {
+                            skipped += 1;
+                            continue;
+                        };
+                        observe.register_external_operation(
+                            payload.trace_id,
+                            payload.operation_name,
+                            payload.service,
+                            payload.scalar_values,
+                        );
+                        registered += 1;
+                    }
+                    Ok(json_resp_cors(
+                        StatusCode::ACCEPTED,
+                        serde_json::to_vec(&json!({
+                            "registered": registered,
+                            "skipped": skipped
+                        }))
+                        .unwrap_or_default(),
                         cors_origin.as_deref(),
                     ))
                 }

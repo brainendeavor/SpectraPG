@@ -9,8 +9,8 @@ pub use sink::{
 };
 use spectrapg_catalog::CatalogCache;
 use spectrapg_protocol::{
-    DecodedValue, FieldDescription, PgWireError, decode_bind_params, decode_wire_value,
-    extract_optional_trace_tags, reconstruct_sql_with_params,
+    DecodedValue, FieldDescription, PgWireError, canonicalize_trace_id, decode_bind_params,
+    decode_wire_value, extract_optional_trace_tags, reconstruct_sql_with_params,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -19,6 +19,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 const MAX_EXTERNAL_OP_SCALARS: usize = 256;
+const RETROACTIVE_BACKFILL_WINDOW_MS: u64 = 2_000;
+const MIN_SCALAR_STR_LEN: usize = 4;
+const MAX_SCALAR_STR_LEN: usize = 128;
+const MIN_SCALAR_INT_ABS: i64 = 1000;
+
+const LOW_CARDINALITY_SCALARS: &[&str] = &[
+    "true", "false", "null", "none", "asc", "desc", "active", "inactive", "pending", "default",
+    "unknown", "admin", "user", "public", "private", "open", "closed", "draft", "deleted", "all",
+    "any", "new", "old", "yes", "no", "ok", "error", "failed", "success", "completed",
+];
+
+/// Returns true when a scalar string has enough cardinality to safely participate in
+/// Zero-Touch Causal Value Fingerprinting without mis-attributing concurrent queries.
+pub fn is_high_entropy_scalar(val: &str) -> bool {
+    let trimmed = val.trim();
+    let len = trimmed.len();
+    if len < MIN_SCALAR_STR_LEN || len > MAX_SCALAR_STR_LEN {
+        return false;
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return n.saturating_abs() >= MIN_SCALAR_INT_ABS;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !LOW_CARDINALITY_SCALARS.contains(&lower.as_str())
+}
 
 /// Controls which queries are retained in the in-memory observability ring buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -163,6 +191,9 @@ fn default_idle_in_tx_warn_ms() -> u64 {
 fn default_bloat_column_warn_bytes() -> usize {
     65_536
 }
+fn default_correlation_ttl_ms() -> u64 {
+    30_000
+}
 fn default_ignore_sql_prefixes() -> Vec<String> {
     vec![
         "SELECT 1".to_string(),
@@ -208,6 +239,8 @@ pub struct ObserveConfig {
     pub idle_in_tx_warn_ms: u64,
     #[serde(default = "default_bloat_column_warn_bytes")]
     pub bloat_column_warn_bytes: usize,
+    #[serde(default = "default_correlation_ttl_ms")]
+    pub correlation_ttl_ms: u64,
     #[serde(default)]
     pub gateway_admin_url: String,
     #[serde(default)]
@@ -234,6 +267,7 @@ impl Default for ObserveConfig {
             slow_query_ms: default_slow_query_ms(),
             idle_in_tx_warn_ms: default_idle_in_tx_warn_ms(),
             bloat_column_warn_bytes: default_bloat_column_warn_bytes(),
+            correlation_ttl_ms: default_correlation_ttl_ms(),
             gateway_admin_url: String::new(),
             log_sink: LogSinkConfig::default(),
         }
@@ -875,22 +909,94 @@ impl ObservabilityEngine {
         scalar_inputs: impl IntoIterator<Item = String>,
     ) {
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-        let ctx = ExternalOperationContext {
-            trace_id: trace_id.into(),
-            operation_name: operation_name.into(),
-            service: service.into(),
-            started_at_ms: now_ms,
-            scalar_values: scalar_inputs
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .take(MAX_EXTERNAL_OP_SCALARS)
-                .collect(),
-        };
-        let mut st = self.state.write();
-        if st.external_operations.len() >= 512 {
-            st.external_operations.pop_front();
+        self.register_external_operation_at(
+            trace_id,
+            operation_name,
+            service,
+            scalar_inputs,
+            now_ms,
+        );
+    }
+
+    pub(crate) fn register_external_operation_at(
+        &self,
+        trace_id: impl Into<String>,
+        operation_name: impl Into<String>,
+        service: impl Into<String>,
+        scalar_inputs: impl IntoIterator<Item = String>,
+        now_ms: u64,
+    ) {
+        let canonical_trace_id = canonicalize_trace_id(&trace_id.into());
+        if canonical_trace_id.is_empty() {
+            return;
         }
-        st.external_operations.push_back(ctx);
+        let op_name = operation_name.into();
+        let svc = service.into();
+        let filtered_scalars: HashSet<String> = scalar_inputs
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_high_entropy_scalar(s))
+            .take(MAX_EXTERNAL_OP_SCALARS)
+            .collect();
+
+        let mut st = self.state.write();
+        let ttl_ms = self.config.correlation_ttl_ms;
+        if ttl_ms > 0 {
+            st.external_operations
+                .retain(|op| now_ms.saturating_sub(op.started_at_ms) <= ttl_ms);
+        }
+
+        // Deduplicate/merge if the same trace_id is registered multiple times
+        if let Some(existing) = st
+            .external_operations
+            .iter_mut()
+            .find(|op| op.trace_id == canonical_trace_id)
+        {
+            existing.started_at_ms = now_ms;
+            for s in &filtered_scalars {
+                if existing.scalar_values.len() >= MAX_EXTERNAL_OP_SCALARS {
+                    break;
+                }
+                existing.scalar_values.insert(s.clone());
+            }
+        } else {
+            if st.external_operations.len() >= 512 {
+                st.external_operations.pop_front();
+            }
+            st.external_operations.push_back(ExternalOperationContext {
+                trace_id: canonical_trace_id.clone(),
+                operation_name: op_name.clone(),
+                service: svc.clone(),
+                started_at_ms: now_ms,
+                scalar_values: filtered_scalars.clone(),
+            });
+        }
+
+        // Retroactive backfill: if an async registration arrives 1-2ms after the first SQL query
+        // already completed, attach correlation to recent uncorrelated queries within the tight window.
+        if !filtered_scalars.is_empty() {
+            for q in st.queries.iter_mut().rev() {
+                if now_ms.saturating_sub(q.timestamp_ms) > RETROACTIVE_BACKFILL_WINDOW_MS {
+                    break;
+                }
+                if q.correlation.is_some() {
+                    continue;
+                }
+                let matched = q
+                    .params
+                    .iter()
+                    .filter_map(|p| p.as_scalar_string())
+                    .any(|val| filtered_scalars.contains(&val));
+                if matched {
+                    q.correlation = Some(CorrelatedContext {
+                        trace_id: canonical_trace_id.clone(),
+                        operation_name: op_name.clone(),
+                        service: svc.clone(),
+                        match_method: "causal_value_fingerprint".to_string(),
+                    });
+                }
+            }
+        }
     }
 
     /// Processes a wire tap event off the hot path: decodes parameters, evaluates N+1 / idle-in-tx / bloat
@@ -1202,7 +1308,7 @@ impl ObservabilityEngine {
                 .cloned()
                 .unwrap_or_else(|| "sql_tagged_op".to_string());
             return Some(CorrelatedContext {
-                trace_id: tp.clone(),
+                trace_id: canonicalize_trace_id(tp),
                 operation_name: op,
                 service: ev.application_name.clone(),
                 match_method: "sqlcommenter_tag".to_string(),
@@ -1222,31 +1328,54 @@ impl ObservabilityEngine {
                 .cloned()
                 .unwrap_or_else(|| "set_local_op".to_string());
             return Some(CorrelatedContext {
-                trace_id: tp.clone(),
+                trace_id: canonicalize_trace_id(tp),
                 operation_name: op,
                 service: ev.application_name.clone(),
                 match_method: "set_local_tag".to_string(),
             });
         }
 
-        // B. Zero-Touch Causal Value & Foreign-Key Fingerprinting against active ExternalOperationContexts
-        let param_scalars: Vec<String> = decoded_params
+        // C. Zero-Touch Causal Value & Foreign-Key Fingerprinting against active ExternalOperationContexts
+        let ttl_ms = self.config.correlation_ttl_ms;
+        if ttl_ms > 0 {
+            let now_ms = ev.timestamp_ms;
+            st.external_operations
+                .retain(|op| now_ms.saturating_sub(op.started_at_ms) <= ttl_ms);
+        }
+
+        let param_scalars: HashSet<String> = decoded_params
             .iter()
             .filter_map(|p| p.as_scalar_string())
+            .filter(|s| is_high_entropy_scalar(s))
             .collect();
 
         if param_scalars.is_empty() {
             return None;
         }
 
-        for op_ctx in st.external_operations.iter_mut().rev() {
-            let matched = param_scalars
+        // Score all non-expired operations by (matched_distinct_scalars, started_at_ms) so
+        // higher-specificity matches beat single-scalar collisions under concurrent traffic.
+        let mut best_idx: Option<usize> = None;
+        let mut best_score: (usize, u64) = (0, 0);
+        for (idx, op_ctx) in st.external_operations.iter().enumerate() {
+            let match_count = param_scalars
                 .iter()
-                .any(|val| op_ctx.scalar_values.contains(val));
-            if matched {
-                // Propagate returned first-row scalar values (e.g., foreign keys like `user_id`, `order_id`,
-                // or PK/FK columns resolved via `spectrapg-catalog`) into the operation's causal set
-                // so downstream queries in the same request automatically chain!
+                .filter(|val| op_ctx.scalar_values.contains(*val))
+                .count();
+            if match_count > 0 {
+                let score = (match_count, op_ctx.started_at_ms);
+                if score >= best_score {
+                    best_score = score;
+                    best_idx = Some(idx);
+                }
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            if let Some(op_ctx) = st.external_operations.get_mut(idx) {
+                // Propagate returned first-row key/ID scalar values (PK/FK columns resolved via
+                // `spectrapg-catalog`, or `id`/`*_id`/`*_uuid` columns) into the operation's
+                // causal set so downstream queries in the same request automatically chain.
                 let cat_snap = self.catalog.as_ref().map(|c| c.snapshot());
                 for (col_idx, cell_opt) in ev.sample_first_row.iter().enumerate() {
                     if let Some(cell_bytes) = cell_opt {
@@ -1255,7 +1384,6 @@ impl ObservabilityEngine {
                             .map(|f| (f.format_code, f.type_oid))
                             .unwrap_or((0, 0));
 
-                        // If catalog metadata is available for this table OID, verify whether the column is a PK/FK or scalar identifier
                         let is_key_or_id = match (cat_snap.as_deref(), field_meta) {
                             (Some(cat), Some(f)) if f.table_oid != 0 => cat
                                 .get_table_by_oid(f.table_oid)
@@ -1264,15 +1392,25 @@ impl ObservabilityEngine {
                                         || tbl.foreign_keys.iter().any(|fk| fk.source_column == f.name)
                                         || f.name == "id"
                                         || f.name.ends_with("_id")
+                                        || f.name.ends_with("_uuid")
                                 })
-                                .unwrap_or(true),
-                            _ => true,
+                                .unwrap_or_else(|| {
+                                    f.name == "id"
+                                        || f.name.ends_with("_id")
+                                        || f.name.ends_with("_uuid")
+                                }),
+                            (_, Some(f)) => {
+                                f.name == "id"
+                                    || f.name.ends_with("_id")
+                                    || f.name.ends_with("_uuid")
+                            }
+                            _ => false,
                         };
 
                         if is_key_or_id && op_ctx.scalar_values.len() < MAX_EXTERNAL_OP_SCALARS {
                             let decoded_col = decode_wire_value(cell_bytes, fmt, oid);
                             if let Some(s) = decoded_col.as_scalar_string() {
-                                if s.len() >= 2 && s.len() <= 128 {
+                                if is_high_entropy_scalar(&s) {
                                     op_ctx.scalar_values.insert(s);
                                 }
                             }
@@ -1507,7 +1645,8 @@ impl ObservabilityEngine {
             .trace_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(canonicalize_trace_id);
 
         let limit = filter.limit.clamp(1, 1000);
         let mut matched_count = 0usize;
@@ -1547,11 +1686,11 @@ impl ObservabilityEngine {
                     continue;
                 }
             }
-            if let Some(trace_id) = trace_filter {
+            if let Some(ref trace_id) = trace_filter {
                 let matched_trace = q
                     .correlation
                     .as_ref()
-                    .map(|c| c.trace_id.as_str() == trace_id)
+                    .map(|c| c.trace_id.as_str() == trace_id.as_str())
                     .unwrap_or(false);
                 if !matched_trace {
                     continue;
@@ -3273,5 +3412,108 @@ mod tests {
         let redacted = engine.correlation_overview(Some("app_db"));
         assert!(redacted.active_operations[0].scalar_preview.is_empty());
         assert_eq!(redacted.active_operations[0].scalar_count, 1);
+    }
+
+    #[test]
+    fn test_correlation_ttl_scoring_backfill_and_w3c_traceparent() {
+        let mut cfg = ObserveConfig::default();
+        cfg.correlation_ttl_ms = 5_000;
+        let engine = ObservabilityEngine::new(cfg);
+
+        // 1. TTL eviction: stale operation from t=1000 must not match query at t=10_000
+        engine.register_external_operation_at(
+            "0195a0b1-0000-7000-8000-000000000001",
+            "StaleOp",
+            "SpectraGQL",
+            vec!["ord_stale_001".to_string()],
+            1_000,
+        );
+        let mut q_stale = base_event(1, None, "H_STALE", "SELECT * FROM orders WHERE id = $1");
+        q_stale.timestamp_ms = 10_000;
+        q_stale.param_oids = vec![25];
+        q_stale.param_formats = vec![0];
+        q_stale.raw_params = vec![Some(Bytes::from_static(b"ord_stale_001"))];
+        let rec_stale = engine.record_wire_event(q_stale);
+        assert!(rec_stale.correlation.is_none());
+
+        // 2. Multi-scalar scoring: op with 2 matching scalars beats newer op with only 1 matching scalar
+        engine.register_external_operation_at(
+            "0195a0b1-0000-7000-8000-000000000002",
+            "SpecificOp",
+            "SpectraGQL",
+            vec!["user_shared_99".to_string(), "order_unique_77".to_string()],
+            10_100,
+        );
+        engine.register_external_operation_at(
+            "0195a0b1-0000-7000-8000-000000000003",
+            "BroaderNewerOp",
+            "SpectraGQL",
+            vec!["user_shared_99".to_string()],
+            10_200,
+        );
+        let mut q_multi = base_event(
+            2,
+            None,
+            "H_MULTI",
+            "SELECT * FROM orders WHERE user_id = $1 AND id = $2",
+        );
+        q_multi.timestamp_ms = 10_300;
+        q_multi.param_oids = vec![25, 25];
+        q_multi.param_formats = vec![0, 0];
+        q_multi.raw_params = vec![
+            Some(Bytes::from_static(b"user_shared_99")),
+            Some(Bytes::from_static(b"order_unique_77")),
+        ];
+        let rec_multi = engine.record_wire_event(q_multi);
+        assert_eq!(
+            rec_multi.correlation.as_ref().map(|c| c.operation_name.as_str()),
+            Some("SpecificOp")
+        );
+
+        // 3. Retroactive backfill: query finishes 500ms before async registration lands
+        let mut q_race = base_event(3, None, "H_RACE", "SELECT * FROM items WHERE slug = $1");
+        q_race.timestamp_ms = 11_000;
+        q_race.param_oids = vec![25];
+        q_race.param_formats = vec![0];
+        q_race.raw_params = vec![Some(Bytes::from_static(b"slug-race-9988"))];
+        let rec_race = engine.record_wire_event(q_race);
+        assert!(rec_race.correlation.is_none());
+
+        engine.register_external_operation_at(
+            "0195a0b1-0000-7000-8000-000000000004",
+            "RaceOp",
+            "SpectraGQL",
+            vec!["slug-race-9988".to_string()],
+            11_500,
+        );
+        let backfilled = engine.query_stream(&QueryFilter {
+            trace_id: Some("0195a0b1-0000-7000-8000-000000000004".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(backfilled.matched_count, 1);
+        assert_eq!(backfilled.items[0].statement_hash, "H_RACE");
+
+        // 4. W3C traceparent via SET LOCAL canonicalizes to hyphenated UUIDv7
+        let mut q_tp = base_event(4, Some(9), "H_TP", "SELECT * FROM widgets LIMIT 20");
+        q_tp.timestamp_ms = 12_000;
+        q_tp.session_tags.insert(
+            "request.spectra.trace_id".to_string(),
+            "00-0195a0b1c2d37e4f8a9b0c1d2e3f4a5b-8a9b0c1d2e3f4a5b-01".to_string(),
+        );
+        let rec_tp = engine.record_wire_event(q_tp);
+        assert_eq!(
+            rec_tp.correlation.as_ref().map(|c| c.trace_id.as_str()),
+            Some("0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b")
+        );
+        assert_eq!(
+            rec_tp.correlation.as_ref().map(|c| c.match_method.as_str()),
+            Some("set_local_tag")
+        );
+        let tp_page = engine.query_stream(&QueryFilter {
+            trace_id: Some("0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(tp_page.matched_count, 1);
+        assert_eq!(tp_page.items[0].statement_hash, "H_TP");
     }
 }

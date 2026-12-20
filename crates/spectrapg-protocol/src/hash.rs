@@ -238,3 +238,121 @@ pub fn classify_sql_command(sql: &str) -> Option<SessionCommand> {
 
     None
 }
+
+/// Canonicalizes a trace identifier so W3C `traceparent` headers (`00-<32-hex>-<16-hex>-01`),
+/// bare 32-hex UUIDs, and hyphenated UUIDs all resolve to the same lowercase hyphenated UUID.
+///
+/// Non-UUID custom trace IDs (e.g. `trace-abc-123`) are returned trimmed and unchanged.
+pub fn canonicalize_trace_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // 1. W3C traceparent: VV-<32-hex-trace-id>-<16-hex-parent-id>-FF
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() == 4
+        && parts[0].len() == 2
+        && parts[1].len() == 32
+        && parts[2].len() == 16
+        && parts[3].len() == 2
+        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return format_32hex_as_uuid(parts[1]);
+    }
+
+    // 2. Bare 32-hex UUID
+    if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return format_32hex_as_uuid(trimmed);
+    }
+
+    // 3. Hyphenated UUID (8-4-4-4-12) -> lowercase canonical form
+    if trimmed.len() == 36
+        && parts.len() == 5
+        && parts[0].len() == 8
+        && parts[1].len() == 4
+        && parts[2].len() == 4
+        && parts[3].len() == 4
+        && parts[4].len() == 12
+        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return trimmed.to_ascii_lowercase();
+    }
+
+    trimmed.to_string()
+}
+
+fn format_32hex_as_uuid(hex32: &str) -> String {
+    let lower = hex32.to_ascii_lowercase();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &lower[0..8],
+        &lower[8..12],
+        &lower[12..16],
+        &lower[16..20],
+        &lower[20..32]
+    )
+}
+
+/// Extracts `(key, value)` from a transaction-local `SELECT set_config(key, value, true)` call
+/// (supporting both inline string literals and `$1`/`$2` bind parameters).
+///
+/// Only matches calls where the 3rd argument (`is_local`) is `true` (or `'t'` / `$3 == true`)
+/// so session-scoped `set_config(..., false)` calls are never misclassified as transaction-local.
+pub fn extract_set_config_local(
+    sql: &str,
+    params: &[crate::DecodedValue],
+) -> Option<(String, String)> {
+    let clean = normalize_sql(sql);
+    let lower = clean.to_ascii_lowercase();
+    let idx = lower.find("set_config(")?;
+    let after = &clean[idx + "set_config(".len()..];
+    let end = after.find(')')?;
+    let args_str = &after[..end];
+    let args: Vec<&str> = args_str.split(',').map(str::trim).collect();
+    if args.len() != 3 {
+        return None;
+    }
+
+    let is_local = resolve_set_config_bool(args[2], params)?;
+    if !is_local {
+        return None;
+    }
+
+    let key = resolve_set_config_str(args[0], params)?;
+    let value = resolve_set_config_str(args[1], params)?;
+    if key.is_empty() || value.is_empty() {
+        return None;
+    }
+    Some((key, value))
+}
+
+fn resolve_set_config_str(arg: &str, params: &[crate::DecodedValue]) -> Option<String> {
+    if let Some(num_str) = arg.strip_prefix('$') {
+        let idx = num_str.parse::<usize>().ok()?.checked_sub(1)?;
+        return params.get(idx)?.as_scalar_string();
+    }
+    if arg.len() >= 2 && arg.starts_with('\'') && arg.ends_with('\'') {
+        return Some(arg[1..arg.len() - 1].replace("''", "'"));
+    }
+    None
+}
+
+fn resolve_set_config_bool(arg: &str, params: &[crate::DecodedValue]) -> Option<bool> {
+    if let Some(num_str) = arg.strip_prefix('$') {
+        let idx = num_str.parse::<usize>().ok()?.checked_sub(1)?;
+        return match params.get(idx)? {
+            crate::DecodedValue::Bool(b) => Some(*b),
+            crate::DecodedValue::Text(s) => Some(s.eq_ignore_ascii_case("true") || s == "t"),
+            _ => None,
+        };
+    }
+    let unquoted = arg.trim_matches('\'');
+    if unquoted.eq_ignore_ascii_case("true") || unquoted.eq_ignore_ascii_case("t") {
+        Some(true)
+    } else if unquoted.eq_ignore_ascii_case("false") || unquoted.eq_ignore_ascii_case("f") {
+        Some(false)
+    } else {
+        None
+    }
+}
