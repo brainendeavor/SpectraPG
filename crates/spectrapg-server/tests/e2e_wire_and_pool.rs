@@ -1263,3 +1263,81 @@ async fn test_spectraconsole_discovery_quarantine_and_correlate_api() {
     assert!(corr_ok.contains("GetOrderDetails"));
     assert!(corr_ok.contains("0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b"));
 }
+
+#[tokio::test]
+async fn test_e2e_sqlcommenter_preserves_distinct_traceparent_on_global_statement_cache_hit() {
+    let (connector, _, backend_parses, _) = create_mock_postgres_connector();
+    let observe = ObservabilityEngine::new(ObserveConfig::default());
+    let pool = Arc::new(
+        TransactionPool::new(
+            PoolConfig {
+                pool_size: 1,
+                ..Default::default()
+            },
+            observe.clone(),
+        )
+        .with_custom_connector(connector),
+    );
+
+    let client = connect_tokio_postgres_to_pool(pool.clone(), "shop", "app-api").await;
+
+    // 1. First query with W3C traceparent A -> populates global SPECTRA_<hash> cache
+    let rows_a = client
+        .query(
+            "/* traceparent='00-0195a0b1c2d37e4f8a9b0c1d2e3f4a5b-8a9b0c1d2e3f4a5b-01', operation='GetItemA' */ SELECT name FROM items WHERE id = $1",
+            &[&1i64],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows_a[0].get::<_, &str>(0), "widget");
+
+    // 2. Second query with identical normalized SQL but W3C traceparent B -> hits SPECTRA_<hash> cache
+    let rows_b = client
+        .query(
+            "/* traceparent='00-0195a0b2c2d37e4f8a9b0c1d2e3f4a5c-8a9b0c1d2e3f4a5c-01', operation='GetItemB' */ SELECT name FROM items WHERE id = $1",
+            &[&2i64],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows_b[0].get::<_, &str>(0), "widget");
+
+    // Backend only parsed the underlying statement ONCE despite varying SQLCommenter comments
+    assert_eq!(
+        backend_parses.load(Ordering::SeqCst),
+        1,
+        "Expected SQLCommenter queries to share the same SPECTRA_<hash> prepared statement"
+    );
+
+    let diag = observe.diagnostics_summary(10);
+    assert!(
+        diag.statement_cache_hits >= 1,
+        "Expected global statement cache hit on second SQLCommenter query"
+    );
+
+    // Each recorded query must carry its OWN canonicalized UUIDv7 trace_id (never leaking A -> B)
+    let trace_a = observe.query_stream(&spectrapg_observe::QueryFilter {
+        trace_id: Some("0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(trace_a.matched_count, 1);
+    assert_eq!(
+        trace_a.items[0]
+            .correlation
+            .as_ref()
+            .map(|c| (c.operation_name.as_str(), c.match_method.as_str())),
+        Some(("GetItemA", "sqlcommenter_tag"))
+    );
+
+    let trace_b = observe.query_stream(&spectrapg_observe::QueryFilter {
+        trace_id: Some("0195a0b2-c2d3-7e4f-8a9b-0c1d2e3f4a5c".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(trace_b.matched_count, 1);
+    assert_eq!(
+        trace_b.items[0]
+            .correlation
+            .as_ref()
+            .map(|c| (c.operation_name.as_str(), c.match_method.as_str())),
+        Some(("GetItemB", "sqlcommenter_tag"))
+    );
+}

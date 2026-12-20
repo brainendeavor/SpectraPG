@@ -12,7 +12,7 @@ use spectrapg_protocol::{
     encode_close_frame, encode_command_complete, encode_describe_frame, encode_error_response,
     encode_parameter_status, encode_parse_complete, encode_parse_frame, encode_password_message,
     encode_ready_for_query, encode_simple_query_frame, encode_ssl_rejection, encode_sync_frame,
-    encode_text_result_set, extract_set_config_local, rewrite_bind_frame_stmt,
+    encode_text_result_set, extract_set_config_local, normalize_sql, rewrite_bind_frame_stmt,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
@@ -1312,7 +1312,7 @@ impl TransactionPool {
                         let existing_def =
                             self.global_statements.read().get(&global_name).cloned();
 
-                        let def = existing_def.unwrap_or_else(|| CachedStatementDef {
+                        let mut client_def = existing_def.unwrap_or_else(|| CachedStatementDef {
                             global_name: global_name.clone(),
                             sql: query.clone(),
                             param_oids: param_oids.clone(),
@@ -1320,12 +1320,21 @@ impl TransactionPool {
                             row_desc_raw: None,
                             row_fields: Vec::new(),
                         });
+                        // Preserve THIS request's raw SQL (including any per-request SQLCommenter
+                        // `/* traceparent='...' */` tags) in `client_stmts` while keeping
+                        // comment-stripped normalized SQL in `global_statements` so trace tags
+                        // never leak across requests on a `SPECTRA_<hash>` cache hit.
+                        client_def.sql = query.clone();
 
-                        client_stmts.insert(stmt_name.clone(), def.clone());
+                        client_stmts.insert(stmt_name.clone(), client_def.clone());
                         self.global_statements
                             .write()
                             .entry(global_name.clone())
-                            .or_insert_with(|| def.clone());
+                            .or_insert_with(|| {
+                                let mut global_def = client_def.clone();
+                                global_def.sql = normalize_sql(&query);
+                                global_def
+                            });
 
                         // Ensure backend is checked out for this extended protocol pipeline
                         if pinned_backend.is_none() {
