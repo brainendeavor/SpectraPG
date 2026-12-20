@@ -1266,7 +1266,7 @@ async fn test_spectraconsole_discovery_quarantine_and_correlate_api() {
 
 #[tokio::test]
 async fn test_e2e_sqlcommenter_preserves_distinct_traceparent_on_global_statement_cache_hit() {
-    let (connector, _, backend_parses, _) = create_mock_postgres_connector();
+    let (connector, _, backend_parses, backend_queries) = create_mock_postgres_connector();
     let observe = ObservabilityEngine::new(ObserveConfig::default());
     let pool = Arc::new(
         TransactionPool::new(
@@ -1290,6 +1290,16 @@ async fn test_e2e_sqlcommenter_preserves_distinct_traceparent_on_global_statemen
         .await
         .unwrap();
     assert_eq!(rows_a[0].get::<_, &str>(0), "widget");
+
+    // Verify backend Parse frame was stripped of Request A's traceparent so pg_prepared_statements stays trace-neutral
+    {
+        let qlog = backend_queries.lock().unwrap();
+        assert!(
+            qlog.iter().all(|q| !q.contains("traceparent")),
+            "Expected backend SPECTRA_<hash> Parse SQL to be trace-neutral, got: {:?}",
+            *qlog
+        );
+    }
 
     // 2. Second query with identical normalized SQL but W3C traceparent B -> hits SPECTRA_<hash> cache
     let rows_b = client

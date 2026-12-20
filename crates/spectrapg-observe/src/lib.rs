@@ -11,6 +11,7 @@ use spectrapg_catalog::CatalogCache;
 use spectrapg_protocol::{
     DecodedValue, FieldDescription, PgWireError, canonicalize_trace_id, decode_bind_params,
     decode_wire_value, extract_optional_trace_tags, reconstruct_sql_with_params,
+    strip_leading_sql_comments,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -1160,41 +1161,39 @@ impl ObservabilityEngine {
         }
 
         // 6. Standalone N+1 Query Burst Detector & Shadow EXPLAIN generator for slow SELECTs
-        if !ev.statement_hash.is_empty() && ev.sql.trim_start().len() >= 6 {
-            let prefix = &ev.sql.trim_start()[..6];
-            if prefix.eq_ignore_ascii_case("SELECT") {
-                self.update_n_plus_one_detector(
-                    &mut st,
-                    &ev,
-                    &safe_sql,
-                    &stored_params,
-                    &correlation,
-                );
-                if is_slow {
-                    let full_select = if !allow_reconstruct {
-                        safe_sql.clone()
-                    } else {
-                        reconstructed_sql.clone().unwrap_or_else(|| {
-                            truncate_utf8(
-                                &reconstruct_sql_with_params(&safe_sql, &stored_params),
-                                max_sql,
-                            )
-                        })
-                    };
-                    if st.shadow_explain_candidates.len() >= 128 {
-                        st.shadow_explain_candidates.pop_front();
-                    }
-                    st.shadow_explain_candidates.push_back(ShadowExplainCandidate {
-                        id,
-                        timestamp_ms: ev.timestamp_ms,
-                        statement_hash: ev.statement_hash.clone(),
-                        duration_us: ev.duration_us,
-                        explain_sql: format!(
-                            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {}",
-                            full_select
-                        ),
+        if !ev.statement_hash.is_empty() && detect_sql_verb(&ev.sql) == "SELECT" {
+            self.update_n_plus_one_detector(
+                &mut st,
+                &ev,
+                &safe_sql,
+                &stored_params,
+                &correlation,
+            );
+            if is_slow {
+                let full_select = if !allow_reconstruct {
+                    strip_leading_sql_comments(&safe_sql).to_string()
+                } else {
+                    let raw_explain = reconstructed_sql.clone().unwrap_or_else(|| {
+                        truncate_utf8(
+                            &reconstruct_sql_with_params(&safe_sql, &stored_params),
+                            max_sql,
+                        )
                     });
+                    strip_leading_sql_comments(&raw_explain).to_string()
+                };
+                if st.shadow_explain_candidates.len() >= 128 {
+                    st.shadow_explain_candidates.pop_front();
                 }
+                st.shadow_explain_candidates.push_back(ShadowExplainCandidate {
+                    id,
+                    timestamp_ms: ev.timestamp_ms,
+                    statement_hash: ev.statement_hash.clone(),
+                    duration_us: ev.duration_us,
+                    explain_sql: format!(
+                        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {}",
+                        full_select
+                    ),
+                });
             }
         }
 
@@ -1304,13 +1303,30 @@ impl ObservabilityEngine {
         if let Some(tp) = tags.get("traceparent").or_else(|| tags.get("trace_id")) {
             let op = tags
                 .get("operation")
-                .or_else(|| tags.get("action"))
                 .cloned()
+                .or_else(|| match (tags.get("controller"), tags.get("action")) {
+                    (Some(ctrl), Some(act)) => Some(format!("{ctrl}.{act}")),
+                    (None, Some(act)) => Some(act.clone()),
+                    _ => None,
+                })
+                .or_else(|| tags.get("route").cloned())
                 .unwrap_or_else(|| "sql_tagged_op".to_string());
+            let service = tags
+                .get("service")
+                .or_else(|| tags.get("application"))
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if ev.application_name.is_empty() {
+                        "sql_client".to_string()
+                    } else {
+                        ev.application_name.clone()
+                    }
+                });
             return Some(CorrelatedContext {
                 trace_id: canonicalize_trace_id(tp),
                 operation_name: op,
-                service: ev.application_name.clone(),
+                service,
                 match_method: "sqlcommenter_tag".to_string(),
             });
         }
@@ -2742,7 +2758,7 @@ fn is_ignored_sql(sql: &str, prefixes: &[String]) -> bool {
     if prefixes.is_empty() {
         return false;
     }
-    let trimmed = sql.trim_start();
+    let trimmed = strip_leading_sql_comments(sql);
     prefixes.iter().any(|p| {
         let p = p.trim();
         !p.is_empty()
@@ -3515,5 +3531,61 @@ mod tests {
         });
         assert_eq!(tp_page.matched_count, 1);
         assert_eq!(tp_page.items[0].statement_hash, "H_TP");
+    }
+
+    #[test]
+    fn test_leading_sqlcommenter_still_triggers_n1_shadow_explain_ignore_and_enriches_context() {
+        let mut cfg = ObserveConfig::default();
+        cfg.n_plus_one_threshold = 3;
+        cfg.slow_query_ms = 50;
+        let engine = ObservabilityEngine::new(cfg);
+
+        // 1. Leading-commented `SELECT 1` is still ignored by ignore_sql_prefixes
+        let q_ping = base_event(
+            1,
+            None,
+            "H_PING",
+            "/* traceparent='00-0195a0b1c2d37e4f8a9b0c1d2e3f4a5b-8a9b0c1d2e3f4a5b-01' */ SELECT 1",
+        );
+        engine.record_wire_event(q_ping);
+        assert_eq!(engine.diagnostics_summary(10).recent_queries.len(), 0);
+
+        // 2. Leading-commented slow SELECTs still trigger N+1 burst detector + clean Shadow EXPLAIN
+        //    and enrich operation_name (controller.action) + service (application)
+        for i in 1..=3i64 {
+            let mut q = base_event(
+                2,
+                Some(10),
+                "H_N1_CMT",
+                "/*application='storefront',controller='orders',action='show',traceparent='00-0195a0b1c2d37e4f8a9b0c1d2e3f4a5b-8a9b0c1d2e3f4a5b-01'*/ SELECT * FROM orders WHERE id = $1",
+            );
+            q.duration_us = 75_000; // 75ms >= 50ms slow_query_ms
+            q.param_oids = vec![20];
+            q.param_formats = vec![0];
+            q.raw_params = vec![Some(Bytes::from(i.to_string()))];
+            let rec = engine.record_wire_event(q);
+            let corr = rec.correlation.expect("sqlcommenter correlation");
+            assert_eq!(corr.trace_id, "0195a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b");
+            assert_eq!(corr.operation_name, "orders.show");
+            assert_eq!(corr.service, "storefront");
+        }
+
+        let diag = engine.diagnostics_summary(10);
+        assert_eq!(
+            diag.n_plus_one_alerts.len(),
+            1,
+            "Leading SQLCommenter SELECT must still trigger N+1 detection"
+        );
+        assert!(
+            !diag.shadow_explain_candidates.is_empty(),
+            "Leading SQLCommenter slow SELECT must still generate Shadow EXPLAIN"
+        );
+        assert!(
+            diag.shadow_explain_candidates[0]
+                .explain_sql
+                .starts_with("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM orders"),
+            "Shadow EXPLAIN should strip leading trace comment: {}",
+            diag.shadow_explain_candidates[0].explain_sql
+        );
     }
 }

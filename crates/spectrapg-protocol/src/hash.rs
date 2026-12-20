@@ -93,30 +93,187 @@ pub fn normalize_sql(sql: &str) -> String {
     out.trim().trim_end_matches(';').trim().to_string()
 }
 
-/// Passively extracts optional `/* key='val',traceparent='...' */` (`sqlcommenter` / OpenTelemetry)
-/// metadata tags from a SQL string if present. Never required for Standalone mode.
-pub fn extract_optional_trace_tags(sql: &str) -> HashMap<String, String> {
-    let mut tags = HashMap::new();
-    let mut rest = sql;
-    while let Some(start) = rest.find("/*") {
-        let after_start = &rest[start + 2..];
-        let Some(end) = after_start.find("*/") else {
+/// Strips leading whitespace, `/* ... */` block comments, and `-- ...\n` line comments
+/// without allocating. Useful for SQL verb detection, ignore-prefix matching, and UI previews.
+pub fn strip_leading_sql_comments(sql: &str) -> &str {
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("/*") {
+            if let Some(end) = rest.find("*/") {
+                s = rest[end + 2..].trim_start();
+                continue;
+            }
             break;
-        };
-        let comment = after_start[..end].trim();
-        for pair in comment.split(',') {
-            let pair = pair.trim();
-            if let Some((k, v)) = pair.split_once('=') {
-                let key = k.trim().to_string();
-                let val = v.trim().trim_matches('\'').trim_matches('"').to_string();
-                if !key.is_empty() && !val.is_empty() {
-                    tags.insert(key, val);
+        }
+        if let Some(rest) = s.strip_prefix("--") {
+            if let Some(nl) = rest.find('\n') {
+                s = rest[nl + 1..].trim_start();
+                continue;
+            }
+            return "";
+        }
+        break;
+    }
+    s
+}
+
+/// Strips top-level `/* ... */` block comments outside single-quoted (`'...'`) and
+/// dollar-quoted (`$$...$$`) SQL literals while preserving the rest of the SQL text.
+///
+/// Used when forwarding `SPECTRA_<hash>` `Parse` frames to PostgreSQL backends so a
+/// first request's `/* traceparent='...' */` tag is never baked into `pg_prepared_statements`.
+pub fn strip_sql_block_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut in_single_quote = false;
+    let mut in_dollar_quote = false;
+
+    while i < bytes.len() {
+        if !in_single_quote && !in_dollar_quote && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                out.push(' ');
+            }
+            continue;
+        }
+
+        if !in_single_quote && i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'$' {
+            in_dollar_quote = !in_dollar_quote;
+            out.push_str("$$");
+            i += 2;
+            continue;
+        }
+
+        if !in_dollar_quote && bytes[i] == b'\'' {
+            out.push('\'');
+            i += 1;
+            if in_single_quote && i < bytes.len() && bytes[i] == b'\'' {
+                // Escaped '' inside single-quoted string
+                out.push('\'');
+                i += 1;
+            } else {
+                in_single_quote = !in_single_quote;
+            }
+            continue;
+        }
+
+        // Preserve UTF-8 characters safely
+        let ch = sql[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out.trim().to_string()
+}
+
+/// Passively extracts optional `/* key='val',traceparent='...' */` (`sqlcommenter` / OpenTelemetry)
+/// or `/* key:val,traceparent:00-... */` (Rails `query_log_tags` / Marginalia) metadata tags
+/// from top-level SQL block comments.
+///
+/// Ignores `/* ... */` sequences inside single-quoted (`'...'`) or dollar-quoted (`$$...$$`)
+/// SQL string literals to prevent user-data trace spoofing, percent-decodes SQLCommenter values,
+/// normalizes keys to lowercase, and bounds extracted tag count and value length.
+pub fn extract_optional_trace_tags(sql: &str) -> HashMap<String, String> {
+    const MAX_TAGS: usize = 32;
+    const MAX_VAL_LEN: usize = 256;
+
+    let mut tags = HashMap::new();
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut in_single_quote = false;
+    let mut in_dollar_quote = false;
+
+    while i < bytes.len() && tags.len() < MAX_TAGS {
+        if !in_single_quote && i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'$' {
+            in_dollar_quote = !in_dollar_quote;
+            i += 2;
+            continue;
+        }
+
+        if !in_dollar_quote && bytes[i] == b'\'' {
+            i += 1;
+            if in_single_quote && i < bytes.len() && bytes[i] == b'\'' {
+                i += 1;
+            } else {
+                in_single_quote = !in_single_quote;
+            }
+            continue;
+        }
+
+        if !in_single_quote && !in_dollar_quote && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i + 2;
+            let mut end = start;
+            let mut closed = false;
+            while end + 1 < bytes.len() {
+                if bytes[end] == b'*' && bytes[end + 1] == b'/' {
+                    closed = true;
+                    break;
+                }
+                end += 1;
+            }
+            if !closed {
+                break;
+            }
+            let comment = sql[start..end].trim();
+            for pair in comment.split(',') {
+                if tags.len() >= MAX_TAGS {
+                    break;
+                }
+                let pair = pair.trim();
+                let parsed = pair.split_once('=').or_else(|| pair.split_once(':'));
+                if let Some((k, v)) = parsed {
+                    let raw_key = percent_decode_sqlcommenter(k.trim());
+                    let key = raw_key.trim().to_ascii_lowercase();
+                    let unquoted_v = v.trim().trim_matches('\'').trim_matches('"');
+                    let val = percent_decode_sqlcommenter(unquoted_v);
+                    let val = val.trim();
+                    if !key.is_empty() && !val.is_empty() && val.len() <= MAX_VAL_LEN {
+                        tags.insert(key, val.to_string());
+                    }
                 }
             }
+            i = end + 2;
+            continue;
         }
-        rest = &after_start[end + 2..];
+
+        i += 1;
     }
     tags
+}
+
+fn percent_decode_sqlcommenter(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h1), Some(h2)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((h1 << 4) | h2);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Classification of SQL statements that affect session or transaction state.

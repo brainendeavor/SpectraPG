@@ -13,6 +13,7 @@ use spectrapg_protocol::{
     encode_parameter_status, encode_parse_complete, encode_parse_frame, encode_password_message,
     encode_ready_for_query, encode_simple_query_frame, encode_ssl_rejection, encode_sync_frame,
     encode_text_result_set, extract_set_config_local, normalize_sql, rewrite_bind_frame_stmt,
+    strip_sql_block_comments,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
@@ -1359,8 +1360,16 @@ impl TransactionPool {
                                 pending_backend_bytes.put_slice(&evict_close);
                                 injected_close_completes += 1;
                             }
+                            let stripped_sql = strip_sql_block_comments(&query);
+                            let backend_sql = if self.config.global_statement_cache
+                                && !stripped_sql.is_empty()
+                            {
+                                stripped_sql.as_str()
+                            } else {
+                                query.as_str()
+                            };
                             let rewritten_parse =
-                                encode_parse_frame(&global_name, &query, &param_oids);
+                                encode_parse_frame(&global_name, backend_sql, &param_oids);
                             pending_backend_bytes.put_slice(&rewritten_parse);
                         } else {
                             // Backend already has `global_name` prepared!

@@ -21,7 +21,7 @@ pub use frame::{
 pub use hash::{
     SessionCommand, canonicalize_trace_id, classify_sql_command, compute_statement_hash,
     compute_statement_hash_scoped, extract_optional_trace_tags, extract_set_config_local,
-    normalize_sql,
+    normalize_sql, strip_leading_sql_comments, strip_sql_block_comments,
 };
 
 #[cfg(test)]
@@ -246,6 +246,48 @@ mod tests {
                 &params
             ),
             None
+        );
+    }
+
+    #[test]
+    fn test_sqlcommenter_literal_safety_percent_decode_and_marginalia() {
+        // 1. String literal & dollar-quoted spoofing must NOT be parsed as trace tags
+        let spoofed_single = "INSERT INTO notes (body) VALUES ('/* traceparent=''00-0195a0b1c2d37e4f8a9b0c1d2e3f4a5b-8a9b0c1d2e3f4a5b-01'' */')";
+        assert!(extract_optional_trace_tags(spoofed_single).is_empty());
+
+        let spoofed_dollar = "SELECT $$/* traceparent='00-0195a0b1c2d37e4f8a9b0c1d2e3f4a5b-8a9b0c1d2e3f4a5b-01' */$$";
+        assert!(extract_optional_trace_tags(spoofed_dollar).is_empty());
+
+        // 2. Official Google SQLCommenter percent-decoding
+        let encoded = "/*action='get%20order',controller='orders',route='%2Fapi%2Fv1%2Forders',traceparent='00-0195a0b1c2d37e4f8a9b0c1d2e3f4a5b-8a9b0c1d2e3f4a5b-01'*/ SELECT * FROM orders";
+        let tags = extract_optional_trace_tags(encoded);
+        assert_eq!(tags.get("action").map(String::as_str), Some("get order"));
+        assert_eq!(tags.get("controller").map(String::as_str), Some("orders"));
+        assert_eq!(tags.get("route").map(String::as_str), Some("/api/v1/orders"));
+        assert_eq!(
+            tags.get("traceparent").map(String::as_str),
+            Some("00-0195a0b1c2d37e4f8a9b0c1d2e3f4a5b-8a9b0c1d2e3f4a5b-01")
+        );
+
+        // 3. Rails query_log_tags / Marginalia key:value syntax
+        let marginalia = "SELECT * FROM users /*application:storefront,controller:users,action:show,traceparent:00-0195a0b1c2d37e4f8a9b0c1d2e3f4a5b-8a9b0c1d2e3f4a5b-01*/";
+        let m_tags = extract_optional_trace_tags(marginalia);
+        assert_eq!(m_tags.get("application").map(String::as_str), Some("storefront"));
+        assert_eq!(m_tags.get("controller").map(String::as_str), Some("users"));
+        assert_eq!(m_tags.get("action").map(String::as_str), Some("show"));
+        assert_eq!(
+            m_tags.get("traceparent").map(String::as_str),
+            Some("00-0195a0b1c2d37e4f8a9b0c1d2e3f4a5b-8a9b0c1d2e3f4a5b-01")
+        );
+
+        // 4. Comment stripping preserves string literals
+        assert_eq!(
+            strip_leading_sql_comments("  /* traceparent='00-abc' */  SELECT * FROM items"),
+            "SELECT * FROM items"
+        );
+        assert_eq!(
+            strip_sql_block_comments("/* traceparent='00-abc' */ SELECT '/* keep */' FROM items"),
+            "SELECT '/* keep */' FROM items"
         );
     }
 }
