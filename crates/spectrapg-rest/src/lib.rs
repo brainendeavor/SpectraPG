@@ -562,6 +562,20 @@ pub fn compile_rpc_sql(
     ))
 }
 
+const DENIED_PRIVILEGED_ROLES: &[&str] = &[
+    "postgres",
+    "rds_superuser",
+    "rdsadmin",
+    "supabase_admin",
+    "cloudsqlsuperuser",
+    "azure_pg_admin",
+];
+
+fn is_denied_role(role: &str) -> bool {
+    let lower = role.trim().to_ascii_lowercase();
+    DENIED_PRIVILEGED_ROLES.iter().any(|&r| r == lower)
+}
+
 /// Extracts PostgreSQL RLS session variables (`request.jwt.claims`, `role`, `request.spectra.user_id`)
 /// from standard `Authorization: Bearer <jwt>` and optional `x-spectra-*` headers.
 pub fn extract_rls_local_settings(
@@ -579,8 +593,13 @@ pub fn extract_rls_local_settings(
             if let Some(claims_json) = decode_jwt_payload(token.trim(), &cfg.jwt_secret) {
                 if let Ok(val) = serde_json::from_str::<Value>(&claims_json) {
                     if let Some(role) = val.get("role").and_then(|r| r.as_str()) {
-                        settings.push(("role".to_string(), role.to_string()));
-                        role_set = true;
+                        if is_denied_role(role) {
+                            spectrapg_observe::security::PgSecurityDetections::global()
+                                .record_rest_denied_role(role);
+                        } else {
+                            settings.push(("role".to_string(), role.to_string()));
+                            role_set = true;
+                        }
                     }
                 }
                 settings.push(("request.jwt.claims".to_string(), claims_json));
@@ -590,8 +609,13 @@ pub fn extract_rls_local_settings(
 
     if let Some(spectra_role) = headers.get("x-spectra-role").and_then(|v| v.to_str().ok()) {
         if !role_set && !spectra_role.is_empty() {
-            settings.push(("role".to_string(), spectra_role.to_string()));
-            role_set = true;
+            if is_denied_role(spectra_role) {
+                spectrapg_observe::security::PgSecurityDetections::global()
+                    .record_rest_denied_role(spectra_role);
+            } else {
+                settings.push(("role".to_string(), spectra_role.to_string()));
+                role_set = true;
+            }
         }
     }
 
@@ -1147,7 +1171,31 @@ fn decode_jwt_payload(token: &str, jwt_secret: &str) -> Option<String> {
         .decode(payload_b64)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
         .ok()?;
-    String::from_utf8(decoded).ok()
+    let payload_str = String::from_utf8(decoded).ok()?;
+
+    if let Ok(val) = serde_json::from_str::<Value>(&payload_str) {
+        const CLOCK_SKEW_SECS: i64 = 60;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if let Some(exp) = val.get("exp").and_then(|v| v.as_i64()) {
+            if now > exp.saturating_add(CLOCK_SKEW_SECS) {
+                spectrapg_observe::security::PgSecurityDetections::global()
+                    .record_rest_expired_jwt("JWT exp claim is in the past");
+                return None;
+            }
+        }
+        if let Some(nbf) = val.get("nbf").and_then(|v| v.as_i64()) {
+            if now.saturating_add(CLOCK_SKEW_SECS) < nbf {
+                spectrapg_observe::security::PgSecurityDetections::global()
+                    .record_rest_expired_jwt("JWT nbf claim is in the future");
+                return None;
+            }
+        }
+    }
+
+    Some(payload_str)
 }
 
 fn url_decode(input: &str) -> String {
@@ -1448,5 +1496,98 @@ mod tests {
         let fallback_settings = extract_rls_local_settings(&headers, &bad_cfg);
         assert!(fallback_settings.contains(&("role".to_string(), "web_anon".to_string())));
         assert!(!fallback_settings.iter().any(|(k, _)| k == "request.jwt.claims"));
+    }
+
+    fn sign_test_rest_jwt(secret: &str, payload: &Value) -> String {
+        let header_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(payload.to_string().as_bytes());
+        let signing_input = format!("{}.{}", header_b64, payload_b64);
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+        let sig = ring::hmac::sign(&key, signing_input.as_bytes());
+        format!(
+            "{}.{}",
+            signing_input,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.as_ref())
+        )
+    }
+
+    #[test]
+    fn test_v5_expired_and_future_nbf_jwt_rejected_and_detected_pg_sec_0003() {
+        let secret = "pg-v5-secret";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        // 1. Expired JWT (120s in past, beyond 60s skew) -> rejected + PG-SEC-0003
+        let expired_jwt = sign_test_rest_jwt(
+            secret,
+            &json!({ "sub": "u1", "role": "app_user", "exp": now - 120 }),
+        );
+        assert!(decode_jwt_payload(&expired_jwt, secret).is_none());
+
+        // 2. Future nbf JWT (120s in future, beyond 60s skew) -> rejected + PG-SEC-0003
+        let future_jwt = sign_test_rest_jwt(
+            secret,
+            &json!({ "sub": "u1", "role": "app_user", "nbf": now + 120, "exp": now + 600 }),
+        );
+        assert!(decode_jwt_payload(&future_jwt, secret).is_none());
+
+        // 3. Valid JWT -> accepted
+        let valid_jwt = sign_test_rest_jwt(
+            secret,
+            &json!({ "sub": "u1", "role": "app_user", "nbf": now - 10, "exp": now + 300 }),
+        );
+        assert!(decode_jwt_payload(&valid_jwt, secret).is_some());
+
+        let report = spectrapg_observe::security::PgSecurityDetections::global()
+            .build_report(vec![], true);
+        assert!(report
+            .recent_alerts
+            .iter()
+            .any(|a| a.diagnostic_code == "PG-SEC-0003" && a.code == "PG_REST_EXPIRED_JWT"));
+    }
+
+    #[test]
+    fn test_v5_superuser_role_blocked_in_jwt_and_header_pg_sec_0004() {
+        let secret = "pg-v5-role-secret";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let cfg = RestConfig {
+            db_schema: "public".to_string(),
+            max_rows: 1000,
+            anon_role: "web_anon".to_string(),
+            jwt_secret: secret.to_string(),
+        };
+
+        // 1. JWT claiming role = "postgres" must be blocked and fall back to anon_role
+        let forged_jwt = sign_test_rest_jwt(
+            secret,
+            &json!({ "sub": "attacker", "role": "postgres", "exp": now + 300 }),
+        );
+        let mut h1 = HeaderMap::new();
+        h1.insert("authorization", format!("Bearer {}", forged_jwt).parse().unwrap());
+        let s1 = extract_rls_local_settings(&h1, &cfg);
+        assert!(!s1.iter().any(|(k, v)| k == "role" && v == "postgres"));
+        assert!(s1.contains(&("role".to_string(), "web_anon".to_string())));
+
+        // 2. X-Spectra-Role: rds_superuser must also be blocked
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-spectra-role", "rds_superuser".parse().unwrap());
+        let s2 = extract_rls_local_settings(&h2, &cfg);
+        assert!(!s2.iter().any(|(k, v)| k == "role" && v == "rds_superuser"));
+        assert!(s2.contains(&("role".to_string(), "web_anon".to_string())));
+
+        let report = spectrapg_observe::security::PgSecurityDetections::global()
+            .build_report(vec![], true);
+        assert!(report
+            .recent_alerts
+            .iter()
+            .any(|a| a.diagnostic_code == "PG-SEC-0004" && a.code == "PG_REST_DENIED_SUPERUSER_ROLE"));
     }
 }

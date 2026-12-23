@@ -23,6 +23,13 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 | [`PG-RUN-0003`](#pg-run-0003) | `run` | `error` | `error` | HTTP 403 (SQLSTATE 42501) | PostgreSQL Permission or Row-Level Security Denied |
 | [`PG-RUN-0004`](#pg-run-0004) | `run` | `error` | `error` | HTTP 404 (SQLSTATE 42P01/42703/42883) | PostgreSQL Undefined Table, Column, or Function |
 | [`PG-RUN-0005`](#pg-run-0005) | `run` | `error` | `error` | HTTP 500/504 (Upstream SQL Error) | PostgreSQL Query Execution Error or Statement Timeout |
+| [`PG-SEC-0001`](#pg-sec-0001) | `sec` | `alert` | `error` | PGv3 Wire Security Detection (V1) | PGv3 Wire Disallowed User Rejected |
+| [`PG-SEC-0002`](#pg-sec-0002) | `sec` | `alert` | `warning` | PGv3 Wire Security Detection (V1) | PGv3 Wire Unconfigured Database Rejected |
+| [`PG-SEC-0003`](#pg-sec-0003) | `sec` | `alert` | `error` | PostgREST Security Detection (V5) | PostgREST Expired or Not-Yet-Valid JWT Rejected |
+| [`PG-SEC-0004`](#pg-sec-0004) | `sec` | `alert` | `critical` | PostgREST Security Detection (V5) | PostgREST Privileged Superuser Role Blocked |
+| [`PG-SEC-0005`](#pg-sec-0005) | `sec` | `alert` | `error` | PostgREST Security Detection (V5) | PostgREST Gateway-Trusted Direct Bypass Suspected |
+| [`PG-SEC-0006`](#pg-sec-0006) | `sec` | `alert` | `error` | Control-Plane Security Detection (V10) | Unauthorized SpectraPG Admin API Request |
+| [`PG-SEC-0007`](#pg-sec-0007) | `sec` | `alert` | `info` | Control-Plane Security Detection (V10) | Quarantined SpectraPG Embedded UI Hit |
 | [`PG-ALT-0001`](#pg-alt-0001) | `alt` | `alert` | `warning` | Observability Alert (N+1 Burst) | N+1 Query Burst Detected |
 | [`PG-ALT-0002`](#pg-alt-0002) | `alt` | `alert` | `warning` | Observability Alert (Idle in Tx) | Idle-in-Transaction Bottleneck Detected |
 | [`PG-ALT-0003`](#pg-alt-0003) | `alt` | `alert` | `warning` | Observability Alert (Payload Bloat) | Column Wire Payload Bloat Detected |
@@ -374,6 +381,159 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 **Verification:** Re-run the fixed query and confirm HTTP 200.
 
 **Related:** [`PG-RUN-0001`](https://fullspectra.io/x/err/PG-RUN-0001), [`PG-RUN-0002`](https://fullspectra.io/x/err/PG-RUN-0002)
+
+---
+
+<a id="pg-sec-0001"></a>
+
+### `PG-SEC-0001` — PGv3 Wire Disallowed User Rejected
+
+- **Domain:** `sec` | **Kind:** `alert` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** PGv3 Wire Security Detection (V1)
+- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0001
+
+**Nature:** A PGv3 wire client on :6432 attempted to connect as a user not listed in [databases.<name>].allowed_users and was rejected with FATAL 28000.
+
+**Common Causes:**
+- An unauthorized service or operator attempted to connect to SpectraPG :6432 with a disallowed role.
+- A legitimate service's database user was omitted from allowed_users.
+
+**Remediation:**
+- Confirm :6432 has zero public ingress.
+- Add authorized service roles to [databases.<name>].allowed_users if legitimate.
+
+**Verification:** Confirm wire_auth_rejected stops incrementing in GET /api/v1/security/detections.
+
+**Related:** [`PG-AUTH-0001`](https://fullspectra.io/x/err/PG-AUTH-0001), [`PG-SEC-0002`](https://fullspectra.io/x/err/PG-SEC-0002)
+
+---
+
+<a id="pg-sec-0002"></a>
+
+### `PG-SEC-0002` — PGv3 Wire Unconfigured Database Rejected
+
+- **Domain:** `sec` | **Kind:** `alert` | **Severity:** `warning` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** PGv3 Wire Security Detection (V1)
+- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0002
+
+**Nature:** A PGv3 wire client requested a database name not configured in SpectraPG and was rejected with FATAL 3D000.
+
+**Common Causes:**
+- A client connected with a wrong database name or probed default database names like 'postgres'.
+
+**Remediation:**
+- Verify DATABASE_URL targets a configured [databases.<name>] entry and keep :6432 private.
+
+**Verification:** Confirm wire_unknown_database remains 0 under normal traffic.
+
+**Related:** [`PG-CFG-0003`](https://fullspectra.io/x/err/PG-CFG-0003), [`PG-SEC-0001`](https://fullspectra.io/x/err/PG-SEC-0001)
+
+---
+
+<a id="pg-sec-0003"></a>
+
+### `PG-SEC-0003` — PostgREST Expired or Not-Yet-Valid JWT Rejected
+
+- **Domain:** `sec` | **Kind:** `alert` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `HTTP 401` | **Stage:** PostgREST Security Detection (V5)
+- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0003
+
+**Nature:** spectrapg-rest rejected a Bearer JWT whose exp claim was in the past or nbf claim was in the future (outside the 60s clock skew leeway).
+
+**Common Causes:**
+- A client or attacker replayed an expired JWT against PostgREST :3000.
+- Clock drift exceeded 60 seconds between the token issuer and SpectraPG.
+
+**Remediation:**
+- Keep :3000 strictly private behind SpectraGQL and verify NTP time synchronization.
+
+**Verification:** Confirm valid, non-expired JWTs succeed and expired tokens are rejected.
+
+**Related:** [`PG-CFG-0006`](https://fullspectra.io/x/err/PG-CFG-0006), [`PG-SEC-0004`](https://fullspectra.io/x/err/PG-SEC-0004)
+
+---
+
+<a id="pg-sec-0004"></a>
+
+### `PG-SEC-0004` — PostgREST Privileged Superuser Role Blocked
+
+- **Domain:** `sec` | **Kind:** `alert` | **Severity:** `critical` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** PostgREST Security Detection (V5)
+- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0004
+
+**Nature:** spectrapg-rest blocked a JWT or X-Spectra-Role header attempting to execute SET LOCAL role with a privileged database superuser role (such as postgres, rds_superuser, or supabase_admin).
+
+**Common Causes:**
+- An attacker attempted to forge a superuser role claim against PostgREST.
+- An IdP or upstream misconfigured the JWT role claim to 'postgres'.
+
+**Remediation:**
+- Ensure :3000 is strictly private behind SpectraGQL.
+- Map application JWT roles to least-privilege PostgreSQL RLS roles (never superusers).
+
+**Verification:** Confirm rest_denied_role_attempts remains 0 and RLS executes under least-privilege roles.
+
+**Related:** [`PG-SEC-0003`](https://fullspectra.io/x/err/PG-SEC-0003), [`PG-SEC-0005`](https://fullspectra.io/x/err/PG-SEC-0005)
+
+---
+
+<a id="pg-sec-0005"></a>
+
+### `PG-SEC-0005` — PostgREST Gateway-Trusted Direct Bypass Suspected
+
+- **Domain:** `sec` | **Kind:** `alert` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** PostgREST Security Detection (V5)
+- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0005
+
+**Nature:** A PostgREST request in Gateway-Trusted Mode (empty jwt_secret) arrived without an x-spectra-request-id header, indicating it may have bypassed SpectraGQL.
+
+**Common Causes:**
+- A client or internal service called SpectraPG :3000 directly instead of routing through SpectraGQL.
+
+**Remediation:**
+- Restrict :3000 network policies so only SpectraGQL can connect, or configure per-DB jwt_secret.
+
+**Verification:** Confirm all PostgREST traffic arrives via SpectraGQL with x-spectra-request-id.
+
+**Related:** [`PG-SEC-0004`](https://fullspectra.io/x/err/PG-SEC-0004)
+
+---
+
+<a id="pg-sec-0006"></a>
+
+### `PG-SEC-0006` — Unauthorized SpectraPG Admin API Request
+
+- **Domain:** `sec` | **Kind:** `alert` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `HTTP 401` | **Stage:** Control-Plane Security Detection (V10)
+- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0006
+
+**Nature:** SpectraPG rejected a request on :6433 due to a missing or invalid SPECTRA_PG_ADMIN_TOKEN (or unset token on a non-loopback bind).
+
+**Common Causes:**
+- Token mismatch between SpectraPG and SpectraConsole.
+- Unauthenticated access attempt against a non-loopback :6433 listener.
+
+**Remediation:**
+- Configure SPECTRA_PG_ADMIN_TOKEN in both SpectraPG and SpectraConsole.
+
+**Verification:** Confirm admin_auth_failures stops incrementing in GET /api/v1/security/detections.
+
+**Related:** [`PG-CFG-0001`](https://fullspectra.io/x/err/PG-CFG-0001), [`PG-SEC-0007`](https://fullspectra.io/x/err/PG-SEC-0007)
+
+---
+
+<a id="pg-sec-0007"></a>
+
+### `PG-SEC-0007` — Quarantined SpectraPG Embedded UI Hit
+
+- **Domain:** `sec` | **Kind:** `alert` | **Severity:** `info` | **Retryable:** `false` | **HTTP Status:** `HTTP 404` | **Stage:** Control-Plane Security Detection (V10)
+- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0007
+
+**Nature:** A request hit /, /ui, /admin, or /dashboard on :6433 while admin.enable_ui = false and received HTTP 404.
+
+**Common Causes:**
+- An operator or scanner navigated directly to the quarantined embedded UI.
+
+**Remediation:**
+- Direct operators to SpectraConsole and keep :6433 private.
+
+**Verification:** Confirm admin_quarantine_hits remains low.
+
+**Related:** [`PG-SEC-0006`](https://fullspectra.io/x/err/PG-SEC-0006)
 
 ---
 

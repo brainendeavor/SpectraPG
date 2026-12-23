@@ -19,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 spectrapg-catalog.workspace = true
 spectrapg-diagnostics.workspace = true
+spectrapg-observe.workspace = true
 spectrapg-pool.workspace = true
 spectrapg-protocol.workspace = true
 thiserror.workspace = true

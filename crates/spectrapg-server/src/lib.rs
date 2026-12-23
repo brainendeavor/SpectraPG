@@ -728,9 +728,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn is_loopback_bind_from_env() -> bool {
+    let addr = std::env::var("SPECTRA_PG__SERVER__ADMIN_LISTEN")
+        .or_else(|_| std::env::var("SPECTRA_PG_ADMIN_LISTEN"))
+        .unwrap_or_else(|_| "127.0.0.1:6433".to_string());
+    let trimmed = addr.trim();
+    trimmed.starts_with("127.")
+        || trimmed.starts_with("localhost:")
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.starts_with("[::1]")
+        || trimmed == "::1"
+}
+
 fn verify_admin_token(req: &Request<hyper::body::Incoming>, expected: &str) -> bool {
     if expected.is_empty() {
-        return true;
+        return is_loopback_bind_from_env();
     }
     let provided = req
         .headers()
@@ -885,6 +897,7 @@ fn spectrapg_capabilities(admin_cfg: &AdminSection) -> Vec<&'static str> {
         "explain",
         "catalog",
         "correlate",
+        "detections",
     ];
     if admin_cfg.enable_sql_runner {
         caps.push("sql_runner");
@@ -937,6 +950,8 @@ pub async fn handle_admin_request_with_config(
     ) || (method == Method::GET && path == "/metrics" && !admin_cfg.require_auth_for_metrics);
 
     if !is_public_route && !verify_admin_token(&req, &admin_cfg.admin_token) {
+        spectrapg_observe::security::PgSecurityDetections::global()
+            .record_admin_auth_failure(&path);
         return Ok(diagnostic_resp_cors(
             error_codes::PG_CFG_0001
                 .envelope("Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints"),
@@ -948,7 +963,13 @@ pub async fn handle_admin_request_with_config(
         (Method::GET, "/")
         | (Method::GET, "/ui")
         | (Method::GET, "/admin")
-        | (Method::GET, "/dashboard") => Ok(admin_ui::handle_dashboard(admin_cfg.enable_ui)),
+        | (Method::GET, "/dashboard") => {
+            if !admin_cfg.enable_ui {
+                spectrapg_observe::security::PgSecurityDetections::global()
+                    .record_admin_quarantine_hit(&path);
+            }
+            Ok(admin_ui::handle_dashboard(admin_cfg.enable_ui))
+        }
 
         (Method::GET, "/favicon.svg") | (Method::GET, "/favicon.ico") => {
             Ok(admin_ui::handle_favicon())
@@ -974,6 +995,71 @@ pub async fn handle_admin_request_with_config(
             error_codes::CATALOG_JSON.as_bytes().to_vec(),
             cors_origin.as_deref(),
         )),
+
+        (Method::GET, "/api/v1/security/detections")
+        | (Method::GET, "/admin/api/v1/security/detections") => {
+            use spectrapg_observe::security::{PgSecurityDetections, PostureCheck};
+            let token_set = !admin_cfg.admin_token.is_empty();
+            let loopback_bind = is_loopback_bind_from_env();
+            let posture = vec![
+                PostureCheck {
+                    id: "PG-POSTURE-01".to_string(),
+                    vector_id: "V10".to_string(),
+                    status: if token_set {
+                        "pass"
+                    } else if loopback_bind {
+                        "warn"
+                    } else {
+                        "fail"
+                    }
+                    .to_string(),
+                    title: "SPECTRA_PG_ADMIN_TOKEN configured".to_string(),
+                    detail: if token_set {
+                        "SPECTRA_PG_ADMIN_TOKEN is active for :6433 Admin API".to_string()
+                    } else if loopback_bind {
+                        "SPECTRA_PG_ADMIN_TOKEN is unset (loopback-only local dev mode)".to_string()
+                    } else {
+                        "SPECTRA_PG_ADMIN_TOKEN is unset on non-loopback bind (failing closed)".to_string()
+                    },
+                    remediation: "Set SPECTRA_PG_ADMIN_TOKEN in SpectraPG and SpectraConsole".to_string(),
+                },
+                PostureCheck {
+                    id: "PG-POSTURE-02".to_string(),
+                    vector_id: "V10".to_string(),
+                    status: if !admin_cfg.enable_ui { "pass" } else { "warn" }.to_string(),
+                    title: "Embedded admin UI quarantine".to_string(),
+                    detail: if !admin_cfg.enable_ui {
+                        "admin.enable_ui is false (managed by SpectraConsole)".to_string()
+                    } else {
+                        "admin.enable_ui is true; disable when managed by SpectraConsole".to_string()
+                    },
+                    remediation: "Set SPECTRA_PG__ADMIN__ENABLE_UI=false when deploying behind SpectraConsole".to_string(),
+                },
+                PostureCheck {
+                    id: "PG-POSTURE-03".to_string(),
+                    vector_id: "V10".to_string(),
+                    status: if !admin_cfg.allow_write_queries { "pass" } else { "warn" }.to_string(),
+                    title: "Admin SQL runner write queries disabled".to_string(),
+                    detail: if !admin_cfg.allow_write_queries {
+                        "allow_write_queries is false (read-only SQL inspection)".to_string()
+                    } else {
+                        "allow_write_queries is true (Admin SQL runner permits mutating SQL)".to_string()
+                    },
+                    remediation: "Keep admin.allow_write_queries = false in production unless explicitly needed".to_string(),
+                },
+                PostureCheck {
+                    id: "PG-POSTURE-04".to_string(),
+                    vector_id: "V5".to_string(),
+                    status: "pass".to_string(),
+                    title: "PostgREST exp/nbf & privileged role guards active".to_string(),
+                    detail: "spectrapg-rest enforces JWT exp/nbf (±60s) and blocks superuser roles (postgres, rds_superuser, supabase_admin)".to_string(),
+                    remediation: "Keep :3000 on private networking behind SpectraGQL".to_string(),
+                },
+            ];
+            let report = PgSecurityDetections::global().build_report(posture, token_set);
+            let body = serde_json::to_vec(&report).unwrap_or_default();
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+        }
 
         (Method::GET, "/api/v1/status") | (Method::GET, "/admin/api/v1/status") => {
             let snap = pool.metrics_snapshot();
@@ -1517,6 +1603,8 @@ pub async fn handle_admin_request_routed_with_config(
     ) || (method == Method::GET && path == "/metrics" && !admin_cfg.require_auth_for_metrics);
 
     if !is_public_route && !verify_admin_token(&req, &admin_cfg.admin_token) {
+        spectrapg_observe::security::PgSecurityDetections::global()
+            .record_admin_auth_failure(&path);
         return Ok(diagnostic_resp_cors(
             error_codes::PG_CFG_0001
                 .envelope("Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints"),
@@ -1528,7 +1616,13 @@ pub async fn handle_admin_request_routed_with_config(
         (Method::GET, "/")
         | (Method::GET, "/ui")
         | (Method::GET, "/admin")
-        | (Method::GET, "/dashboard") => Ok(admin_ui::handle_dashboard(admin_cfg.enable_ui)),
+        | (Method::GET, "/dashboard") => {
+            if !admin_cfg.enable_ui {
+                spectrapg_observe::security::PgSecurityDetections::global()
+                    .record_admin_quarantine_hit(&path);
+            }
+            Ok(admin_ui::handle_dashboard(admin_cfg.enable_ui))
+        }
 
         (Method::GET, "/favicon.svg") | (Method::GET, "/favicon.ico") => {
             Ok(admin_ui::handle_favicon())
@@ -1568,6 +1662,71 @@ pub async fn handle_admin_request_routed_with_config(
             error_codes::CATALOG_JSON.as_bytes().to_vec(),
             cors_origin.as_deref(),
         )),
+
+        (Method::GET, "/api/v1/security/detections")
+        | (Method::GET, "/admin/api/v1/security/detections") => {
+            use spectrapg_observe::security::{PgSecurityDetections, PostureCheck};
+            let token_set = !admin_cfg.admin_token.is_empty();
+            let loopback_bind = is_loopback_bind_from_env();
+            let posture = vec![
+                PostureCheck {
+                    id: "PG-POSTURE-01".to_string(),
+                    vector_id: "V10".to_string(),
+                    status: if token_set {
+                        "pass"
+                    } else if loopback_bind {
+                        "warn"
+                    } else {
+                        "fail"
+                    }
+                    .to_string(),
+                    title: "SPECTRA_PG_ADMIN_TOKEN configured".to_string(),
+                    detail: if token_set {
+                        "SPECTRA_PG_ADMIN_TOKEN is active for :6433 Admin API".to_string()
+                    } else if loopback_bind {
+                        "SPECTRA_PG_ADMIN_TOKEN is unset (loopback-only local dev mode)".to_string()
+                    } else {
+                        "SPECTRA_PG_ADMIN_TOKEN is unset on non-loopback bind (failing closed)".to_string()
+                    },
+                    remediation: "Set SPECTRA_PG_ADMIN_TOKEN in SpectraPG and SpectraConsole".to_string(),
+                },
+                PostureCheck {
+                    id: "PG-POSTURE-02".to_string(),
+                    vector_id: "V10".to_string(),
+                    status: if !admin_cfg.enable_ui { "pass" } else { "warn" }.to_string(),
+                    title: "Embedded admin UI quarantine".to_string(),
+                    detail: if !admin_cfg.enable_ui {
+                        "admin.enable_ui is false (managed by SpectraConsole)".to_string()
+                    } else {
+                        "admin.enable_ui is true; disable when managed by SpectraConsole".to_string()
+                    },
+                    remediation: "Set SPECTRA_PG__ADMIN__ENABLE_UI=false when deploying behind SpectraConsole".to_string(),
+                },
+                PostureCheck {
+                    id: "PG-POSTURE-03".to_string(),
+                    vector_id: "V10".to_string(),
+                    status: if !admin_cfg.allow_write_queries { "pass" } else { "warn" }.to_string(),
+                    title: "Admin SQL runner write queries disabled".to_string(),
+                    detail: if !admin_cfg.allow_write_queries {
+                        "allow_write_queries is false (read-only SQL inspection)".to_string()
+                    } else {
+                        "allow_write_queries is true (Admin SQL runner permits mutating SQL)".to_string()
+                    },
+                    remediation: "Keep admin.allow_write_queries = false in production unless explicitly needed".to_string(),
+                },
+                PostureCheck {
+                    id: "PG-POSTURE-04".to_string(),
+                    vector_id: "V5".to_string(),
+                    status: "pass".to_string(),
+                    title: "PostgREST exp/nbf & privileged role guards active".to_string(),
+                    detail: "spectrapg-rest enforces JWT exp/nbf (±60s) and blocks superuser roles (postgres, rds_superuser, supabase_admin)".to_string(),
+                    remediation: "Keep :3000 on private networking behind SpectraGQL".to_string(),
+                },
+            ];
+            let report = PgSecurityDetections::global().build_report(posture, token_set);
+            let body = serde_json::to_vec(&report).unwrap_or_default();
+            Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+        }
 
         (Method::GET, "/api/v1/status") | (Method::GET, "/admin/api/v1/status") => {
             let dbs = router.database_names();
