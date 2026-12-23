@@ -764,9 +764,10 @@ pub async fn handle_rest_request_routed(
     };
 
     let Some(target) = targets.get(&db_name) else {
-        return Ok(error_json_response(
-            StatusCode::NOT_FOUND,
-            &format!("Database '{}' is not configured", db_name),
+        return Ok(diagnostic_json_response(
+            spectrapg_diagnostics::PG_REQ_0003
+                .envelope(format!("Database '{}' is not configured", db_name))
+                .with_context(json!({ "database": db_name })),
         ));
     };
 
@@ -932,9 +933,10 @@ async fn handle_rest_request_with_path(
     let sql = match sql_result {
         Ok(s) => s,
         Err(e) => {
-            return Ok(error_json_response(
-                StatusCode::BAD_REQUEST,
-                &e.to_string(),
+            return Ok(diagnostic_json_response(
+                spectrapg_diagnostics::PG_REQ_0001
+                    .envelope(e.to_string())
+                    .with_context(json!({ "path": path })),
             ));
         }
     };
@@ -983,10 +985,7 @@ async fn handle_rest_request_with_path(
             };
             Ok(json_response(status, json_str.into_bytes()))
         }
-        Err(e) => Ok(error_json_response(
-            StatusCode::BAD_REQUEST,
-            &e.to_string(),
-        )),
+        Err(e) => Ok(translate_pg_execution_error(&e.to_string())),
     }
 }
 
@@ -1193,6 +1192,46 @@ fn error_json_response(status: StatusCode, message: &str) -> Response<Full<Bytes
     }))
     .unwrap_or_default();
     json_response(status, payload)
+}
+
+fn extract_sqlstate(msg: &str) -> Option<&str> {
+    let start = msg.find('[')? + 1;
+    let end = msg[start..].find(']')? + start;
+    let code = &msg[start..end];
+    if code.len() == 5 && code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+fn translate_pg_execution_error(msg: &str) -> Response<Full<Bytes>> {
+    let sqlstate = extract_sqlstate(msg);
+    let (def, status_override) = match sqlstate {
+        Some(s) if s.starts_with("23") => (&spectrapg_diagnostics::PG_RUN_0002, Some(409)),
+        Some("42501") => (&spectrapg_diagnostics::PG_RUN_0003, Some(403)),
+        Some("42P01") | Some("42703") | Some("42883") => {
+            (&spectrapg_diagnostics::PG_RUN_0004, Some(404))
+        }
+        Some("57014") => (&spectrapg_diagnostics::PG_RUN_0005, Some(504)),
+        Some(s) if s == "53300" || s.starts_with("08") => {
+            (&spectrapg_diagnostics::PG_RUN_0001, Some(503))
+        }
+        _ if msg.to_ascii_lowercase().contains("pool")
+            || msg.to_ascii_lowercase().contains("semaphore")
+            || msg.to_ascii_lowercase().contains("connect") =>
+        {
+            (&spectrapg_diagnostics::PG_RUN_0001, Some(503))
+        }
+        _ => (&spectrapg_diagnostics::PG_RUN_0005, Some(500)),
+    };
+    let mut env = def
+        .envelope(msg)
+        .with_context(json!({ "sqlstate": sqlstate }));
+    if let Some(code) = status_override {
+        env = env.with_http_status(code);
+    }
+    diagnostic_json_response(env)
 }
 
 fn diagnostic_json_response(

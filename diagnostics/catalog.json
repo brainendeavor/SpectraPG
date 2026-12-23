@@ -185,6 +185,259 @@
       "deprecated_by": null,
       "order": 70,
       "docs_url": "https://fullspectra.io/x/err/PG-CFG-0007"
+    },
+    {
+      "code": "PG-AUTH-0001",
+      "slug": "pg-auth-0001",
+      "domain": "auth",
+      "kind": "error",
+      "severity": "error",
+      "retryable": false,
+      "http_status": null,
+      "stage": "PGv3 Wire (SQLSTATE 28000)",
+      "title": "PostgreSQL Wire Role Not Permitted",
+      "nature": "SpectraPG rejected a client PGv3 StartupMessage because the requested PostgreSQL user is not in the configured allowed_users list.",
+      "default_hint": "Connect using an authorized PostgreSQL role or add the role to pool.allowed_users in spectra-pg.toml.",
+      "causes": [
+        "Client DATABASE_URL specifies a role not listed in allowed_users."
+      ],
+      "remediation": [
+        "Update DATABASE_URL to use an allowed role, or add the role to spectra-pg.toml."
+      ],
+      "verification": "Connect via psql using an allowed role and confirm Startup completes.",
+      "related": [
+        "PG-CFG-0002",
+        "PG-REQ-0003"
+      ],
+      "deprecated_by": null,
+      "order": 110,
+      "docs_url": "https://fullspectra.io/x/err/PG-AUTH-0001"
+    },
+    {
+      "code": "PG-REQ-0001",
+      "slug": "pg-req-0001",
+      "domain": "req",
+      "kind": "error",
+      "severity": "error",
+      "retryable": false,
+      "http_status": 400,
+      "stage": "HTTP 400 (PostgREST Compile)",
+      "title": "PostgREST Query Compilation or Schema Validation Error",
+      "nature": "SpectraPG's PostgREST compiler rejected the query because of an unknown column, missing foreign-key relationship for resource embedding, or malformed filter/payload.",
+      "default_hint": "Verify table/column names and foreign-key relationships against GET /openapi.json (or /db/<name>/openapi.json).",
+      "causes": [
+        "Unknown column in select/filter/order query parameters.",
+        "Embedded resource requested without a foreign-key constraint in pg_catalog.",
+        "Malformed JSON body on POST/PATCH."
+      ],
+      "remediation": [
+        "Inspect GET /openapi.json to verify introspected tables, columns, and foreign keys.",
+        "Reload catalog if a recent migration added the column or FK."
+      ],
+      "verification": "Re-issue the PostgREST request with valid column/FK names and confirm HTTP 200.",
+      "related": [
+        "PG-RUN-0004"
+      ],
+      "deprecated_by": null,
+      "order": 210,
+      "docs_url": "https://fullspectra.io/x/err/PG-REQ-0001"
+    },
+    {
+      "code": "PG-REQ-0002",
+      "slug": "pg-req-0002",
+      "domain": "req",
+      "kind": "error",
+      "severity": "error",
+      "retryable": false,
+      "http_status": null,
+      "stage": "PGv3 Wire (SQLSTATE 08P01)",
+      "title": "PostgreSQL v3.0 Wire Protocol Framing Error",
+      "nature": "SpectraPG received a malformed PostgreSQL v3.0 wire frame or unsupported startup protocol version.",
+      "default_hint": "Ensure the client driver speaks PostgreSQL v3.0 wire protocol (TLS/SSL negotiation or SCRAM-SHA-256).",
+      "causes": [
+        "Non-PostgreSQL client connected to port :6432.",
+        "Corrupted wire frame length or invalid UTF-8 C-string."
+      ],
+      "remediation": [
+        "Verify clients targeting :6432 are standard PostgreSQL v3.0 drivers (psql, tokio-postgres, pg, psycopg)."
+      ],
+      "verification": "Connect with psql and execute SELECT 1.",
+      "related": [
+        "PG-AUTH-0001"
+      ],
+      "deprecated_by": null,
+      "order": 220,
+      "docs_url": "https://fullspectra.io/x/err/PG-REQ-0002"
+    },
+    {
+      "code": "PG-REQ-0003",
+      "slug": "pg-req-0003",
+      "domain": "req",
+      "kind": "error",
+      "severity": "error",
+      "retryable": false,
+      "http_status": 404,
+      "stage": "PGv3 3D000 / HTTP 404 (Multi-DB)",
+      "title": "Unconfigured PostgreSQL Database Slice",
+      "nature": "The requested database name is not configured in SpectraPG's isolated database registry (wildcards and implicit fallbacks are forbidden).",
+      "default_hint": "Target an explicitly configured database name listed in GET /api/v1/status.",
+      "causes": [
+        "Typo in database name in DATABASE_URL, ?db=<name>, or /db/<name>/....",
+        "Database was not declared under [databases.<name>] in spectra-pg.toml."
+      ],
+      "remediation": [
+        "Check GET /api/v1/status for configured database names.",
+        "Declare the missing database explicitly under [databases.<name>] in spectra-pg.toml."
+      ],
+      "verification": "Retry targeting the configured database name and confirm connection succeeds.",
+      "related": [
+        "PG-CFG-0003",
+        "PG-CFG-0004"
+      ],
+      "deprecated_by": null,
+      "order": 230,
+      "docs_url": "https://fullspectra.io/x/err/PG-REQ-0003"
+    },
+    {
+      "code": "PG-RUN-0001",
+      "slug": "pg-run-0001",
+      "domain": "run",
+      "kind": "error",
+      "severity": "critical",
+      "retryable": true,
+      "http_status": 503,
+      "stage": "HTTP 503 / SQLSTATE 53300 (Pool)",
+      "title": "PostgreSQL Connection Pool Exhausted or Upstream Unreachable",
+      "nature": "SpectraPG could not check out a physical backend connection or the upstream PostgreSQL server rejected/dropped the connection.",
+      "default_hint": "Inspect SpectraPG -> Pools & Cache and Idle-in-Transaction alerts; increase pool_size if upstream capacity allows.",
+      "causes": [
+        "All physical backend connections are busy or held by long idle-in-transaction sessions.",
+        "Upstream PostgreSQL reached max_connections (53300) or is unreachable (08*)."
+      ],
+      "remediation": [
+        "Check GET /api/v1/pools and GET /api/v1/alerts/idle-in-tx in SpectraConsole.",
+        "Commit or roll back long-running transactions promptly, or tune pool_size."
+      ],
+      "verification": "Confirm waiting_clients returns to 0 in GET /api/v1/pools.",
+      "related": [
+        "PG-CFG-0002",
+        "PG-RUN-0005"
+      ],
+      "deprecated_by": null,
+      "order": 310,
+      "docs_url": "https://fullspectra.io/x/err/PG-RUN-0001"
+    },
+    {
+      "code": "PG-RUN-0002",
+      "slug": "pg-run-0002",
+      "domain": "run",
+      "kind": "error",
+      "severity": "warning",
+      "retryable": false,
+      "http_status": 409,
+      "stage": "HTTP 409 (SQLSTATE 23*)",
+      "title": "PostgreSQL Integrity Constraint Violation",
+      "nature": "Upstream PostgreSQL rejected the write because of a unique, foreign-key, check, or not-null constraint violation (SQLSTATE class 23).",
+      "default_hint": "Inspect the SQLSTATE and constraint details in context, and adjust the write payload or use upsert/ON CONFLICT.",
+      "causes": [
+        "Duplicate key value violates unique constraint (23505).",
+        "Foreign key reference does not exist (23503) or NOT NULL column missing (23502)."
+      ],
+      "remediation": [
+        "Check the SQLSTATE and PostgreSQL error message in the diagnostic payload.",
+        "Use idempotent upsert semantics or supply valid referenced keys."
+      ],
+      "verification": "Retry with a valid payload and confirm HTTP 200/201.",
+      "related": [
+        "PG-REQ-0001"
+      ],
+      "deprecated_by": null,
+      "order": 320,
+      "docs_url": "https://fullspectra.io/x/err/PG-RUN-0002"
+    },
+    {
+      "code": "PG-RUN-0003",
+      "slug": "pg-run-0003",
+      "domain": "run",
+      "kind": "error",
+      "severity": "error",
+      "retryable": false,
+      "http_status": 403,
+      "stage": "HTTP 403 (SQLSTATE 42501)",
+      "title": "PostgreSQL Permission or Row-Level Security Denied",
+      "nature": "Upstream PostgreSQL denied the operation due to insufficient table/schema privileges or a Row-Level Security (RLS) policy violation (SQLSTATE 42501).",
+      "default_hint": "Verify the JWT role claim (or anon_role) has the required GRANTs and satisfies table RLS policies.",
+      "causes": [
+        "Missing GRANT SELECT/INSERT/UPDATE/DELETE for the active PostgreSQL role.",
+        "Row-Level Security USING or WITH CHECK expression evaluated to false."
+      ],
+      "remediation": [
+        "Inspect the active role and RLS policies for the target table in PostgreSQL.",
+        "Ensure the caller's JWT carries the expected role and subject claims."
+      ],
+      "verification": "Retry with an authorized JWT/role and confirm HTTP 200.",
+      "related": [
+        "PG-CFG-0006"
+      ],
+      "deprecated_by": null,
+      "order": 330,
+      "docs_url": "https://fullspectra.io/x/err/PG-RUN-0003"
+    },
+    {
+      "code": "PG-RUN-0004",
+      "slug": "pg-run-0004",
+      "domain": "run",
+      "kind": "error",
+      "severity": "error",
+      "retryable": false,
+      "http_status": 404,
+      "stage": "HTTP 404 (SQLSTATE 42P01/42703/42883)",
+      "title": "PostgreSQL Undefined Table, Column, or Function",
+      "nature": "Upstream PostgreSQL reported that the referenced relation, column, or RPC function does not exist in the target schema.",
+      "default_hint": "Verify database migrations have been applied and check db_schema in spectra-pg.toml.",
+      "causes": [
+        "Pending database migration has not created the table/function yet.",
+        "Table resides in a different schema than rest.db_schema."
+      ],
+      "remediation": [
+        "Run pending database migrations and verify the table exists in the configured db_schema."
+      ],
+      "verification": "Confirm the table appears in GET /openapi.json and retry the query.",
+      "related": [
+        "PG-REQ-0001"
+      ],
+      "deprecated_by": null,
+      "order": 340,
+      "docs_url": "https://fullspectra.io/x/err/PG-RUN-0004"
+    },
+    {
+      "code": "PG-RUN-0005",
+      "slug": "pg-run-0005",
+      "domain": "run",
+      "kind": "error",
+      "severity": "error",
+      "retryable": true,
+      "http_status": 500,
+      "stage": "HTTP 500/504 (Upstream SQL Error)",
+      "title": "PostgreSQL Query Execution Error or Statement Timeout",
+      "nature": "Upstream PostgreSQL returned an execution error or cancelled the query due to statement_timeout (SQLSTATE 57014).",
+      "default_hint": "Inspect the SQLSTATE, PostgreSQL error message, and correlated trace in SpectraConsole -> Queries & Errors.",
+      "causes": [
+        "Query exceeded statement_timeout (57014).",
+        "Data type conversion error, division by zero, or internal PostgreSQL execution error."
+      ],
+      "remediation": [
+        "Open SpectraPG -> Errors in SpectraConsole and inspect the reconstructed SQL and SQLSTATE.",
+        "Add an index or optimize the query if it hit statement_timeout."
+      ],
+      "verification": "Re-run the fixed query and confirm HTTP 200.",
+      "related": [
+        "PG-RUN-0001",
+        "PG-RUN-0002"
+      ],
+      "deprecated_by": null,
+      "order": 350,
+      "docs_url": "https://fullspectra.io/x/err/PG-RUN-0005"
     }
   ]
 }

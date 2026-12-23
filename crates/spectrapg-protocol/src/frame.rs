@@ -900,7 +900,17 @@ pub fn encode_command_complete(tag: &str) -> Bytes {
 }
 
 pub fn encode_error_response(severity: &str, code: &str, message: &str) -> Bytes {
-    let mut payload = BytesMut::with_capacity(128);
+    encode_error_response_detailed(severity, code, message, None, None)
+}
+
+pub fn encode_error_response_detailed(
+    severity: &str,
+    code: &str,
+    message: &str,
+    detail: Option<&str>,
+    hint: Option<&str>,
+) -> Bytes {
+    let mut payload = BytesMut::with_capacity(192);
     payload.put_u8(b'S');
     payload.put_slice(severity.as_bytes());
     payload.put_u8(0);
@@ -913,6 +923,16 @@ pub fn encode_error_response(severity: &str, code: &str, message: &str) -> Bytes
     payload.put_u8(b'M');
     payload.put_slice(message.as_bytes());
     payload.put_u8(0);
+    if let Some(d) = detail {
+        payload.put_u8(b'D');
+        payload.put_slice(d.as_bytes());
+        payload.put_u8(0);
+    }
+    if let Some(h) = hint {
+        payload.put_u8(b'H');
+        payload.put_slice(h.as_bytes());
+        payload.put_u8(0);
+    }
     payload.put_u8(0);
 
     let body_len = 4 + payload.len();

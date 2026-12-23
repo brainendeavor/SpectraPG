@@ -286,51 +286,78 @@ impl CatalogCache {
     ) {
         let cache = self.clone();
         tokio::spawn(async move {
-            let Ok((client, mut conn)) =
-                tokio_postgres::connect(&upstream_url, tokio_postgres::NoTls).await
-            else {
-                return;
-            };
+            let mut backoff_secs = 2u64;
+            loop {
+                let (client, mut conn) =
+                    match tokio_postgres::connect(&upstream_url, tokio_postgres::NoTls).await {
+                        Ok(pair) => {
+                            backoff_secs = 2;
+                            pair
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "[db={}] Catalog LISTEN/NOTIFY connect failed ({}); retrying in {}s",
+                                db_name,
+                                e,
+                                backoff_secs
+                            );
+                            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs * 2).min(30);
+                            continue;
+                        }
+                    };
 
-            let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-            tokio::spawn(async move {
-                use futures_util::future::poll_fn;
-                while let Some(Ok(msg)) = poll_fn(|cx| conn.poll_message(cx)).await {
-                    if let tokio_postgres::AsyncMessage::Notification(n) = msg {
-                        let _ = notify_tx.send(n.channel().to_string());
+                let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                tokio::spawn(async move {
+                    use futures_util::future::poll_fn;
+                    while let Some(Ok(msg)) = poll_fn(|cx| conn.poll_message(cx)).await {
+                        if let tokio_postgres::AsyncMessage::Notification(n) = msg {
+                            let _ = notify_tx.send(n.channel().to_string());
+                        }
                     }
-                }
-            });
+                });
 
-            if let Err(e) = cache.reload_from_postgres(&client, &default_schema).await {
-                log::warn!(
-                    "[db={}] Initial pg_catalog introspection warning: {}",
-                    db_name,
-                    e
-                );
-            } else {
-                log::info!(
-                    "[db={}] Loaded live pg_catalog schema snapshot for schema '{}'",
-                    db_name,
-                    default_schema
-                );
-            }
-
-            let _ = client
-                .batch_execute("LISTEN spectrapg_schema_reload; LISTEN pgrst;")
-                .await;
-
-            while let Some(channel) = notify_rx.recv().await {
-                if Self::is_reload_notification(&channel) {
-                    log::info!(
-                        "[db={}] Received NOTIFY on '{}' — hot-reloading pg_catalog snapshot",
+                if let Err(e) = cache.reload_from_postgres(&client, &default_schema).await {
+                    log::warn!(
+                        "[db={}] Initial pg_catalog introspection warning: {}",
                         db_name,
-                        channel
+                        e
                     );
-                    if let Err(e) = cache.reload_from_postgres(&client, &default_schema).await {
-                        log::warn!("[db={}] Hot-reload pg_catalog failed: {}", db_name, e);
+                } else {
+                    log::info!(
+                        "[db={}] Loaded live pg_catalog schema snapshot for schema '{}'",
+                        db_name,
+                        default_schema
+                    );
+                }
+
+                if let Err(e) = client
+                    .batch_execute("LISTEN spectrapg_schema_reload; LISTEN pgrst;")
+                    .await
+                {
+                    log::warn!("[db={}] Catalog LISTEN setup failed: {}", db_name, e);
+                }
+
+                while let Some(channel) = notify_rx.recv().await {
+                    if Self::is_reload_notification(&channel) {
+                        log::info!(
+                            "[db={}] Received NOTIFY on '{}' — hot-reloading pg_catalog snapshot",
+                            db_name,
+                            channel
+                        );
+                        if let Err(e) = cache.reload_from_postgres(&client, &default_schema).await {
+                            log::warn!("[db={}] Hot-reload pg_catalog failed: {}", db_name, e);
+                        }
                     }
                 }
+
+                log::warn!(
+                    "[db={}] Catalog LISTEN/NOTIFY connection closed; reconnecting in {}s",
+                    db_name,
+                    backoff_secs
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(30);
             }
         });
     }
