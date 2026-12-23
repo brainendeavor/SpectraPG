@@ -63,3 +63,5 @@ When serving multiple PostgreSQL databases from a single `SpectraPG` process, ev
 * **Check Workspace:** `cargo check --workspace`
 * **Run Unit & Integration Tests:** `cargo test --workspace`
 * **Live PostgreSQL 16 Verification:** `./scripts/e2e_live_postgres.sh` (requires Docker and `psql`)
+
+* **Release & Lockfile Hygiene:** Whenever bumping `version` in the root `Cargo.toml`, always run `cargo metadata --format-version 1 > /dev/null` before committing and stage **both** `Cargo.toml` and `Cargo.lock` in the `chore(release)` commit so `--locked` Docker/CI builds never drift.
