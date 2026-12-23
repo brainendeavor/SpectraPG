@@ -1067,9 +1067,11 @@ dependencies = [
  "serde",
  "serde_json",
  "spectrapg-catalog",
+ "spectrapg-diagnostics",
  "spectrapg-pool",
  "spectrapg-protocol",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -1098,6 +1100,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "toml 0.8.23",
+ "uuid",
 ]
 
 [[package]]

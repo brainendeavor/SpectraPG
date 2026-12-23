@@ -742,23 +742,24 @@ pub async fn handle_rest_request_routed(
     let (db_name, inner_path) = if let Some(after_db) = raw_path.strip_prefix("db/") {
         let (db_seg, rest) = after_db.split_once('/').unwrap_or((after_db, ""));
         if db_seg.is_empty() {
-            return Ok(error_json_response(
-                StatusCode::BAD_REQUEST,
-                "Explicit database name required in /db/<name>/... path",
+            return Ok(diagnostic_json_response(
+                spectrapg_diagnostics::PG_CFG_0004
+                    .envelope("Explicit database name required in /db/<name>/... path"),
             ));
         }
         (db_seg.to_string(), rest.trim_matches('/').to_string())
     } else if raw_path == "db" {
-        return Ok(error_json_response(
-            StatusCode::BAD_REQUEST,
-            "Explicit database name required in /db/<name>/... path",
+        return Ok(diagnostic_json_response(
+            spectrapg_diagnostics::PG_CFG_0004
+                .envelope("Explicit database name required in /db/<name>/... path"),
         ));
     } else if let Some(hdb) = header_db {
         (hdb, raw_path)
     } else {
-        return Ok(error_json_response(
-            StatusCode::BAD_REQUEST,
-            "Explicit database required via /db/<name>/... path prefix or X-Spectra-Database header",
+        return Ok(diagnostic_json_response(
+            spectrapg_diagnostics::PG_CFG_0004.envelope(
+                "Explicit database required via /db/<name>/... path prefix or X-Spectra-Database header",
+            ),
         ));
     };
 
@@ -816,9 +817,9 @@ async fn handle_rest_request_with_path(
                 .or_else(|| auth_val.strip_prefix("bearer "))
             {
                 if decode_jwt_payload(token.trim(), &cfg.jwt_secret).is_none() {
-                    return Ok(error_json_response(
-                        StatusCode::UNAUTHORIZED,
-                        "Invalid JWT signature or malformed Bearer token",
+                    return Ok(diagnostic_json_response(
+                        spectrapg_diagnostics::PG_CFG_0006
+                            .envelope("Invalid JWT signature or malformed Bearer token"),
                     ));
                 }
             }
@@ -1192,6 +1193,28 @@ fn error_json_response(status: StatusCode, message: &str) -> Response<Full<Bytes
     }))
     .unwrap_or_default();
     json_response(status, payload)
+}
+
+fn diagnostic_json_response(
+    envelope: spectrapg_diagnostics::DiagnosticEnvelope,
+) -> Response<Full<Bytes>> {
+    let trace_id = uuid::Uuid::now_v7().to_string();
+    let with_trace = envelope.with_trace_id(trace_id.clone());
+    let status = StatusCode::from_u16(with_trace.http_status())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let payload = serde_json::to_vec(&with_trace.to_json()).unwrap_or_default();
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .header("access-control-allow-origin", "*")
+        .header(
+            spectrapg_diagnostics::HEADER_DIAGNOSTIC_SCHEMA,
+            spectrapg_diagnostics::DIAGNOSTIC_ENVELOPE_SCHEMA,
+        )
+        .header(spectrapg_diagnostics::HEADER_ERROR_CODE, with_trace.code())
+        .header(spectrapg_diagnostics::HEADER_TRACE_ID, trace_id)
+        .body(Full::new(Bytes::from(payload)))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
 #[cfg(test)]

@@ -222,17 +222,20 @@ impl SpectraPgConfig {
 
         if let Some(path) = config_path {
             if Path::new(path).exists() {
-                let raw = std::fs::read_to_string(path)
-                    .with_context(|| format!("Failed to read config file {}", path))?;
-                cfg = toml::from_str(&raw)
-                    .with_context(|| format!("Failed to parse TOML in {}", path))?;
+                let raw = std::fs::read_to_string(path).with_context(|| {
+                    error_codes::PG_CFG_0005.format_cli(format!("Failed to read config file {}", path))
+                })?;
+                cfg = toml::from_str(&raw).with_context(|| {
+                    error_codes::PG_CFG_0005.format_cli(format!("Failed to parse TOML in {}", path))
+                })?;
             }
         } else if Path::new("spectra-pg.toml").exists() {
-            if let Ok(raw) = std::fs::read_to_string("spectra-pg.toml") {
-                if let Ok(parsed) = toml::from_str::<Self>(&raw) {
-                    cfg = parsed;
-                }
-            }
+            let raw = std::fs::read_to_string("spectra-pg.toml").with_context(|| {
+                error_codes::PG_CFG_0005.format_cli("Failed to read spectra-pg.toml")
+            })?;
+            cfg = toml::from_str::<Self>(&raw).with_context(|| {
+                error_codes::PG_CFG_0005.format_cli("Failed to parse TOML in spectra-pg.toml")
+            })?;
         }
 
         let env_get = |k: &str| -> Option<&str> {
@@ -490,9 +493,9 @@ impl SpectraPgConfig {
         for (name, sec) in &self.databases {
             let trimmed = name.trim();
             if trimmed.is_empty() || trimmed == "*" {
-                return Err(anyhow!(
+                return Err(anyhow!(error_codes::PG_CFG_0003.format_cli(
                     "Wildcard or empty database names are not permitted; configure each database explicitly"
-                ));
+                )));
             }
             if self
                 .pool
@@ -500,24 +503,26 @@ impl SpectraPgConfig {
                 .iter()
                 .any(|a| a.eq_ignore_ascii_case(trimmed))
             {
-                return Err(anyhow!(
+                return Err(anyhow!(error_codes::PG_CFG_0003.format_cli(format!(
                     "Configured database '{}' collides with pool.admin_databases",
                     trimmed
-                ));
+                ))));
             }
             if sec.url.trim().is_empty() {
-                return Err(anyhow!(
+                return Err(anyhow!(error_codes::PG_CFG_0002.format_cli(format!(
                     "Configured database '{}' is missing an upstream URL",
                     trimmed
-                ));
+                ))));
             }
         }
         Ok(())
     }
 
     pub fn build_pool_config(&self) -> Result<PoolConfig> {
-        let mut pcfg =
-            PoolConfig::from_postgres_url(&self.upstream.url, self.upstream.pool_size)?;
+        let mut pcfg = PoolConfig::from_postgres_url(&self.upstream.url, self.upstream.pool_size)
+            .with_context(|| {
+                error_codes::PG_CFG_0002.format_cli("Invalid upstream PostgreSQL URL")
+            })?;
         pcfg.pool_mode = if self.pool.mode.eq_ignore_ascii_case("session") {
             PoolMode::Session
         } else {
@@ -539,9 +544,9 @@ impl SpectraPgConfig {
             let pcfg = self.build_pool_config()?;
             let name = pcfg.upstream_database.clone();
             if name.is_empty() || name == "*" {
-                return Err(anyhow!(
+                return Err(anyhow!(error_codes::PG_CFG_0003.format_cli(
                     "Upstream URL must specify an explicit database name (wildcards are not permitted)"
-                ));
+                )));
             }
             if self
                 .pool
@@ -549,10 +554,10 @@ impl SpectraPgConfig {
                 .iter()
                 .any(|a| a.eq_ignore_ascii_case(&name))
             {
-                return Err(anyhow!(
+                return Err(anyhow!(error_codes::PG_CFG_0003.format_cli(format!(
                     "Upstream database '{}' collides with pool.admin_databases",
                     name
-                ));
+                ))));
             }
             return Ok(vec![ResolvedDatabaseConfig {
                 name,
@@ -932,14 +937,9 @@ pub async fn handle_admin_request_with_config(
     ) || (method == Method::GET && path == "/metrics" && !admin_cfg.require_auth_for_metrics);
 
     if !is_public_route && !verify_admin_token(&req, &admin_cfg.admin_token) {
-        return Ok(json_resp_cors(
-            StatusCode::UNAUTHORIZED,
-            serde_json::to_vec(&error_codes::PG_CFG_0001.json_body(
-                "Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints",
-                "Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints",
-                None,
-            ))
-            .unwrap_or_default(),
+        return Ok(diagnostic_resp_cors(
+            error_codes::PG_CFG_0001
+                .envelope("Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints"),
             cors_origin.as_deref(),
         ));
     }
@@ -1186,12 +1186,10 @@ pub async fn handle_admin_request_with_config(
             };
             let requested_read_only = payload.read_only.unwrap_or(true);
             if !requested_read_only && !admin_cfg.allow_write_queries {
-                return Ok(json_resp_cors(
-                    StatusCode::FORBIDDEN,
-                    serde_json::to_vec(&json!({
-                        "error": "Write queries are disabled (admin.allow_write_queries = false). Run in read-only mode or enable write queries explicitly."
-                    }))
-                    .unwrap_or_default(),
+                return Ok(diagnostic_resp_cors(
+                    error_codes::PG_CFG_0007.envelope(
+                        "Write queries are disabled (admin.allow_write_queries = false). Run in read-only mode or enable write queries explicitly.",
+                    ),
                     cors_origin.as_deref(),
                 ));
             }
@@ -1371,6 +1369,41 @@ fn text_resp(status: StatusCode, content_type: &str, body: String) -> Response<F
         })
 }
 
+fn diagnostic_resp_cors(
+    envelope: error_codes::DiagnosticEnvelope,
+    cors_origin: Option<&str>,
+) -> Response<Full<Bytes>> {
+    let trace_id = uuid::Uuid::now_v7().to_string();
+    let with_trace = envelope.with_trace_id(trace_id.clone());
+    let status = StatusCode::from_u16(with_trace.http_status())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = serde_json::to_vec(&with_trace.to_json()).unwrap_or_default();
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .header(
+            error_codes::HEADER_DIAGNOSTIC_SCHEMA,
+            error_codes::DIAGNOSTIC_ENVELOPE_SCHEMA,
+        )
+        .header(error_codes::HEADER_ERROR_CODE, with_trace.code())
+        .header(error_codes::HEADER_TRACE_ID, trace_id);
+    if let Some(origin) = cors_origin {
+        builder = builder
+            .header("access-control-allow-origin", origin)
+            .header("access-control-allow-methods", "GET, POST, OPTIONS")
+            .header(
+                "access-control-allow-headers",
+                "content-type, authorization, x-admin-token, x-spectra-admin-token",
+            )
+            .header("vary", "Origin");
+    }
+    builder.body(Full::new(Bytes::from(body))).unwrap_or_else(|_| {
+        let mut resp = Response::new(Full::new(Bytes::new()));
+        *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        resp
+    })
+}
+
 fn json_resp_cors(
     status: StatusCode,
     body: Vec<u8>,
@@ -1484,14 +1517,9 @@ pub async fn handle_admin_request_routed_with_config(
     ) || (method == Method::GET && path == "/metrics" && !admin_cfg.require_auth_for_metrics);
 
     if !is_public_route && !verify_admin_token(&req, &admin_cfg.admin_token) {
-        return Ok(json_resp_cors(
-            StatusCode::UNAUTHORIZED,
-            serde_json::to_vec(&error_codes::PG_CFG_0001.json_body(
-                "Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints",
-                "Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints",
-                None,
-            ))
-            .unwrap_or_default(),
+        return Ok(diagnostic_resp_cors(
+            error_codes::PG_CFG_0001
+                .envelope("Valid SPECTRA_PG_ADMIN_TOKEN is required to access Admin API endpoints"),
             cors_origin.as_deref(),
         ));
     }
@@ -1585,12 +1613,9 @@ pub async fn handle_admin_request_routed_with_config(
 
         (Method::POST, "/api/v1/queries/clear") => {
             let Some(db_name) = query_db else {
-                return Ok(json_resp_cors(
-                    StatusCode::BAD_REQUEST,
-                    serde_json::to_vec(&json!({
-                        "error": "Explicit ?db=<name> query parameter is required"
-                    }))
-                    .unwrap_or_default(),
+                return Ok(diagnostic_resp_cors(
+                    error_codes::PG_CFG_0004
+                        .envelope("Explicit ?db=<name> query parameter is required"),
                     cors_origin.as_deref(),
                 ));
             };
@@ -1633,12 +1658,10 @@ pub async fn handle_admin_request_routed_with_config(
             };
             let target_db = payload.database.filter(|d| !d.is_empty()).or(query_db);
             let Some(db_name) = target_db else {
-                return Ok(json_resp_cors(
-                    StatusCode::BAD_REQUEST,
-                    serde_json::to_vec(&json!({
-                        "error": "Explicit 'database' field or ?db=<name> query parameter is required"
-                    }))
-                    .unwrap_or_default(),
+                return Ok(diagnostic_resp_cors(
+                    error_codes::PG_CFG_0004.envelope(
+                        "Explicit 'database' field or ?db=<name> query parameter is required",
+                    ),
                     cors_origin.as_deref(),
                 ));
             };
@@ -1705,12 +1728,10 @@ pub async fn handle_admin_request_routed_with_config(
             };
             let target_db = payload.database.filter(|d| !d.is_empty()).or(query_db);
             let Some(db_name) = target_db else {
-                return Ok(json_resp_cors(
-                    StatusCode::BAD_REQUEST,
-                    serde_json::to_vec(&json!({
-                        "error": "Explicit 'database' field or ?db=<name> query parameter is required"
-                    }))
-                    .unwrap_or_default(),
+                return Ok(diagnostic_resp_cors(
+                    error_codes::PG_CFG_0004.envelope(
+                        "Explicit 'database' field or ?db=<name> query parameter is required",
+                    ),
                     cors_origin.as_deref(),
                 ));
             };
@@ -1788,12 +1809,9 @@ pub async fn handle_admin_request_routed_with_config(
         | (Method::GET, "/api/v1/correlate")
         | (Method::GET, "/api/v1/correlate/operations") => {
             let Some(db_name) = query_db else {
-                return Ok(json_resp_cors(
-                    StatusCode::BAD_REQUEST,
-                    serde_json::to_vec(&json!({
-                        "error": "Explicit ?db=<name> query parameter is required"
-                    }))
-                    .unwrap_or_default(),
+                return Ok(diagnostic_resp_cors(
+                    error_codes::PG_CFG_0004
+                        .envelope("Explicit ?db=<name> query parameter is required"),
                     cors_origin.as_deref(),
                 ));
             };
@@ -1870,12 +1888,10 @@ pub async fn handle_admin_request_routed_with_config(
             };
             let target_db = payload.database.filter(|d| !d.is_empty()).or(query_db);
             let Some(db_name) = target_db else {
-                return Ok(json_resp_cors(
-                    StatusCode::BAD_REQUEST,
-                    serde_json::to_vec(&json!({
-                        "error": "Explicit 'database' field or ?db=<name> query parameter is required"
-                    }))
-                    .unwrap_or_default(),
+                return Ok(diagnostic_resp_cors(
+                    error_codes::PG_CFG_0004.envelope(
+                        "Explicit 'database' field or ?db=<name> query parameter is required",
+                    ),
                     cors_origin.as_deref(),
                 ));
             };
@@ -1891,12 +1907,10 @@ pub async fn handle_admin_request_routed_with_config(
             };
             let requested_read_only = payload.read_only.unwrap_or(true);
             if !requested_read_only && !admin_cfg.allow_write_queries {
-                return Ok(json_resp_cors(
-                    StatusCode::FORBIDDEN,
-                    serde_json::to_vec(&json!({
-                        "error": "Write queries are disabled (admin.allow_write_queries = false). Run in read-only mode or enable write queries explicitly."
-                    }))
-                    .unwrap_or_default(),
+                return Ok(diagnostic_resp_cors(
+                    error_codes::PG_CFG_0007.envelope(
+                        "Write queries are disabled (admin.allow_write_queries = false). Run in read-only mode or enable write queries explicitly.",
+                    ),
                     cors_origin.as_deref(),
                 ));
             }
@@ -1926,12 +1940,9 @@ pub async fn handle_admin_request_routed_with_config(
 
         (Method::GET, "/api/v1/catalog") => {
             let Some(db_name) = query_db else {
-                return Ok(json_resp_cors(
-                    StatusCode::BAD_REQUEST,
-                    serde_json::to_vec(&json!({
-                        "error": "Explicit ?db=<name> query parameter is required"
-                    }))
-                    .unwrap_or_default(),
+                return Ok(diagnostic_resp_cors(
+                    error_codes::PG_CFG_0004
+                        .envelope("Explicit ?db=<name> query parameter is required"),
                     cors_origin.as_deref(),
                 ));
             };

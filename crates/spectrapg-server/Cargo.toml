@@ -33,6 +33,7 @@ spectrapg-rest.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
 toml.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 base64.workspace = true

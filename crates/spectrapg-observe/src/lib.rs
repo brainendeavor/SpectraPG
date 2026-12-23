@@ -468,6 +468,8 @@ pub struct IdleInTxAlert {
     pub tx_id: u64,
     pub idle_duration_ms: u64,
     pub subsequent_sql: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<CorrelatedContext>,
 }
 
 /// Standalone DataRow Payload Bloat Alert.
@@ -481,6 +483,8 @@ pub struct BloatAlert {
     pub column_bytes: usize,
     pub total_wire_bytes: usize,
     pub rows_returned: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<CorrelatedContext>,
 }
 
 /// Reconstructed Error Snapshot when Postgres returns `ErrorResponse ('E')`.
@@ -495,6 +499,8 @@ pub struct QueryErrorSnapshot {
     pub reconstructed_sql: String,
     pub params: Vec<DecodedValue>,
     pub error: PgWireError,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<CorrelatedContext>,
 }
 
 /// Shadow `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` candidate generated for slow `SELECT` queries.
@@ -505,6 +511,8 @@ pub struct ShadowExplainCandidate {
     pub statement_hash: String,
     pub duration_us: u64,
     pub explain_sql: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<CorrelatedContext>,
 }
 
 #[derive(Debug, Clone)]
@@ -1112,6 +1120,7 @@ impl ObservabilityEngine {
                 reconstructed_sql: full_sql,
                 params: stored_params.clone(),
                 error: wire_err.clone(),
+                correlation: correlation.clone(),
             });
         }
 
@@ -1131,6 +1140,7 @@ impl ObservabilityEngine {
                     tx_id,
                     idle_duration_ms: idle_ms,
                     subsequent_sql: safe_sql.clone(),
+                    correlation: correlation.clone(),
                 });
             }
         }
@@ -1156,6 +1166,7 @@ impl ObservabilityEngine {
                     column_bytes: col_bytes,
                     total_wire_bytes: ev.wire_bytes,
                     rows_returned: ev.rows_returned,
+                    correlation: correlation.clone(),
                 });
             }
         }
@@ -1193,6 +1204,7 @@ impl ObservabilityEngine {
                         "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {}",
                         full_select
                     ),
+                    correlation: correlation.clone(),
                 });
             }
         }
