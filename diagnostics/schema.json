@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fullspectra.io/schemas/spectra.diagnostic-catalog.v1.json",
+  "title": "FullSpectra Diagnostic Catalog & Runtime Envelope Schema (v1)",
+  "description": "Canonical machine-readable schema for per-service diagnostic catalogs (spectra.diagnostic-catalog/v1) and runtime diagnostic envelopes (spectra.diagnostic/v1).",
+  "type": "object",
+  "required": [
+    "schema",
+    "service",
+    "service_label",
+    "prefix",
+    "site_id",
+    "canonical_base_url",
+    "canonical_path",
+    "switchboard_base_url",
+    "entries"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "spectra.diagnostic-catalog/v1"
+    },
+    "service": {
+      "type": "string",
+      "enum": ["spectraconsole", "spectragql", "spectraflux", "spectrapg"]
+    },
+    "service_label": {
+      "type": "string",
+      "minLength": 1
+    },
+    "prefix": {
+      "type": "string",
+      "enum": ["SC", "GQL", "FLUX", "PG"]
+    },
+    "site_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "canonical_base_url": {
+      "type": "string",
+      "format": "uri"
+    },
+    "canonical_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "switchboard_base_url": {
+      "type": "string",
+      "format": "uri"
+    },
+    "repo_doc_url": {
+      "type": "string",
+      "format": "uri"
+    },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/catalogEntry"
+      }
+    }
+  },
+  "$defs": {
+    "domain": {
+      "type": "string",
+      "enum": ["cfg", "auth", "req", "run", "abi", "dep", "alt", "sec", "trc"]
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["error", "alert", "warning"]
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["info", "warning", "error", "critical"]
+    },
+    "code": {
+      "type": "string",
+      "pattern": "^(SC|GQL|FLUX|PG)-(CFG|AUTH|REQ|RUN|ABI|DEP|ALT|SEC|TRC)-[0-9]{4}$"
+    },
+    "catalogEntry": {
+      "type": "object",
+      "required": [
+        "code",
+        "domain",
+        "kind",
+        "severity",
+        "retryable",
+        "stage",
+        "title",
+        "nature",
+        "default_hint",
+        "causes",
+        "remediation",
+        "verification",
+        "docs_url"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "$ref": "#/$defs/code" },
+        "slug": { "type": "string", "minLength": 1 },
+        "domain": { "$ref": "#/$defs/domain" },
+        "kind": { "$ref": "#/$defs/kind" },
+        "severity": { "$ref": "#/$defs/severity" },
+        "retryable": { "type": "boolean" },
+        "http_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },
+        "stage": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "nature": { "type": "string", "minLength": 1 },
+        "default_hint": { "type": "string", "minLength": 1 },
+        "causes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "remediation": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "verification": { "type": "string", "minLength": 1 },
+        "related": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/code" }
+        },
+        "deprecated_by": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/code" }
+          ]
+        },
+        "order": { "type": "integer", "minimum": 0 },
+        "docs_url": { "type": "string", "format": "uri" }
+      }
+    },
+    "diagnosticPayload": {
+      "type": "object",
+      "required": [
+        "code",
+        "service",
+        "domain",
+        "kind",
+        "severity",
+        "retryable",
+        "title",
+        "message",
+        "causes",
+        "remediation",
+        "verification",
+        "docs_url"
+      ],
+      "properties": {
+        "code": { "$ref": "#/$defs/code" },
+        "service": { "type": "string", "minLength": 1 },
+        "domain": { "$ref": "#/$defs/domain" },
+        "kind": { "$ref": "#/$defs/kind" },
+        "severity": { "$ref": "#/$defs/severity" },
+        "retryable": { "type": "boolean" },
+        "http_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },
+        "title": { "type": "string", "minLength": 1 },
+        "message": { "type": "string", "minLength": 1 },
+        "hint": { "type": "string", "minLength": 1 },
+        "causes": { "type": "array", "items": { "type": "string" } },
+        "remediation": { "type": "array", "items": { "type": "string" } },
+        "verification": { "type": "string", "minLength": 1 },
+        "trace_id": { "type": ["string", "null"] },
+        "hlc": { "type": ["string", "null"] },
+        "context": { "type": ["object", "null"] },
+        "related": { "type": "array", "items": { "$ref": "#/$defs/code" } },
+        "docs_url": { "type": "string", "format": "uri" }
+      }
+    },
+    "diagnosticEnvelope": {
+      "type": "object",
+      "required": ["schema", "diagnostic"],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "const": "spectra.diagnostic/v1" },
+        "diagnostic": { "$ref": "#/$defs/diagnosticPayload" }
+      }
+    },
+    "diagnosticBatchEnvelope": {
+      "type": "object",
+      "required": ["schema", "diagnostics"],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "const": "spectra.diagnostic/v1" },
+        "diagnostics": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/diagnosticPayload" }
+        }
+      }
+    }
+  }
+}

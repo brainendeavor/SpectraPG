@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/spectrapg-diagnostics",
     "crates/spectrapg-protocol",
     "crates/spectrapg-catalog",
     "crates/spectrapg-pool",
@@ -54,6 +55,7 @@ tokio-postgres = { version = "0.7", features = [
 toml = "0.8"
 uuid = { version = "1.16.0", features = ["v4", "v7", "serde"] }
 
+spectrapg-diagnostics = { path = "crates/spectrapg-diagnostics" }
 spectrapg-protocol = { path = "crates/spectrapg-protocol" }
 spectrapg-catalog = { path = "crates/spectrapg-catalog" }
 spectrapg-pool = { path = "crates/spectrapg-pool" }

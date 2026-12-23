@@ -1,0 +1,190 @@
+{
+  "schema": "spectra.diagnostic-catalog/v1",
+  "service": "spectrapg",
+  "service_label": "SpectraPG",
+  "prefix": "PG",
+  "site_id": "spectrapg.dev",
+  "canonical_base_url": "https://spectrapg.dev",
+  "canonical_path": "/docs/errors",
+  "switchboard_base_url": "https://fullspectra.io/x/err",
+  "repo_doc_url": "https://github.com/brainendeavor/SpectraPG/blob/main/docs/error-codes.md",
+  "entries": [
+    {
+      "code": "PG-CFG-0001",
+      "slug": "pg-cfg-0001",
+      "domain": "cfg",
+      "kind": "error",
+      "severity": "error",
+      "retryable": false,
+      "http_status": 401,
+      "stage": "HTTP 401 (Admin API)",
+      "title": "Admin API Token Required or Invalid",
+      "nature": "SpectraPG rejected a request to :6433 /api/v1/* with HTTP 401 Unauthorized because SPECTRA_PG_ADMIN_TOKEN is active and the caller's Bearer token was missing or mismatched.",
+      "default_hint": "Set SPECTRA_PG_ADMIN_TOKEN on SpectraPG and configure the matching SPECTRA_PG_ADMIN_TOKEN in SpectraConsole (or pass Authorization: Bearer <token>).",
+      "causes": [
+        "SPECTRA_PG_ADMIN_TOKEN is set on SpectraPG, but missing on SpectraConsole (SC-CFG-0001).",
+        "Token mismatch between SpectraPG and SpectraConsole (SC-CFG-0002)."
+      ],
+      "remediation": [
+        "Set SPECTRA_PG_ADMIN_TOKEN to the exact same value on both SpectraPG and SpectraConsole, then restart SpectraConsole."
+      ],
+      "verification": "Open SpectraPG -> Pools & Cache in SpectraConsole and confirm pool metrics load.",
+      "related": [
+        "SC-CFG-0001",
+        "SC-CFG-0002"
+      ],
+      "deprecated_by": null,
+      "order": 10,
+      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0001"
+    },
+    {
+      "code": "PG-CFG-0002",
+      "slug": "pg-cfg-0002",
+      "domain": "cfg",
+      "kind": "error",
+      "severity": "critical",
+      "retryable": false,
+      "http_status": null,
+      "stage": "Startup (Pool Init)",
+      "title": "Invalid or Missing Upstream Database URL",
+      "nature": "SpectraPG could not parse or connect to the upstream PostgreSQL URL.",
+      "default_hint": "Supply a valid PostgreSQL connection string via DATABASE_URL, --upstream, or [databases.<name>].upstream_url in spectra-pg.toml.",
+      "causes": [
+        "Missing DATABASE_URL / --upstream / [databases.<name>].upstream_url.",
+        "Unescaped special characters (e.g. @, :, #) in the database password."
+      ],
+      "remediation": [
+        "Provide a valid postgres://user:pass@host:5432/dbname URL with URL-encoded password characters."
+      ],
+      "verification": "Check SpectraPG -> Pools & Cache for active/idle backend connections.",
+      "related": [],
+      "deprecated_by": null,
+      "order": 20,
+      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0002"
+    },
+    {
+      "code": "PG-CFG-0003",
+      "slug": "pg-cfg-0003",
+      "domain": "cfg",
+      "kind": "error",
+      "severity": "critical",
+      "retryable": false,
+      "http_status": null,
+      "stage": "Startup (Validation)",
+      "title": "Invalid Multi-Database Identifier",
+      "nature": "A configured database slice name in spectra-pg.toml is empty or uses the forbidden wildcard '*'.",
+      "default_hint": "Database names in spectra-pg.toml must be non-empty and cannot use wildcard '*' fallbacks.",
+      "causes": [
+        "Attempting to configure a catch-all wildcard database pool."
+      ],
+      "remediation": [
+        "Declare every PostgreSQL database explicitly under [databases.<name>]."
+      ],
+      "verification": "Restart SpectraPG and confirm all expected database names appear in /api/v1/status.",
+      "related": [
+        "PG-CFG-0004"
+      ],
+      "deprecated_by": null,
+      "order": 30,
+      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0003"
+    },
+    {
+      "code": "PG-CFG-0004",
+      "slug": "pg-cfg-0004",
+      "domain": "cfg",
+      "kind": "error",
+      "severity": "error",
+      "retryable": false,
+      "http_status": 400,
+      "stage": "HTTP 400 (Multi-DB API)",
+      "title": "Missing Explicit Database Selector",
+      "nature": "A multi-database SpectraPG instance received an Admin or PostgREST request without specifying which database slice to target.",
+      "default_hint": "In multi-database mode, pass ?db=<name> on Admin API endpoints or /db/<name>/... (or X-Spectra-Database) on PostgREST endpoints.",
+      "causes": [
+        "Calling /api/v1/queries without ?db=<name> or PostgREST without /db/<name>/... or X-Spectra-Database."
+      ],
+      "remediation": [
+        "Pass ?db=<name> on Admin API calls (SpectraConsole attaches this automatically via the DB dropdown)."
+      ],
+      "verification": "Re-issue the request with ?db=<name> and verify HTTP 200.",
+      "related": [
+        "PG-CFG-0003"
+      ],
+      "deprecated_by": null,
+      "order": 40,
+      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0004"
+    },
+    {
+      "code": "PG-CFG-0005",
+      "slug": "pg-cfg-0005",
+      "domain": "cfg",
+      "kind": "error",
+      "severity": "critical",
+      "retryable": false,
+      "http_status": null,
+      "stage": "Startup (Config Parse)",
+      "title": "Invalid TOML Configuration",
+      "nature": "spectra-pg.toml failed TOML syntax or schema parsing.",
+      "default_hint": "Validate spectra-pg.toml syntax and schema fields (pool sizes, bind addresses, and [databases.*] sections).",
+      "causes": [
+        "Invalid bind address, pool size, or malformed [databases.*] section."
+      ],
+      "remediation": [
+        "Validate spectra-pg.toml against the reference schema and fix the reported field."
+      ],
+      "verification": "Restart SpectraPG and verify /healthz returns HTTP 200.",
+      "related": [],
+      "deprecated_by": null,
+      "order": 50,
+      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0005"
+    },
+    {
+      "code": "PG-CFG-0006",
+      "slug": "pg-cfg-0006",
+      "domain": "cfg",
+      "kind": "error",
+      "severity": "error",
+      "retryable": false,
+      "http_status": 401,
+      "stage": "Startup / REST Auth",
+      "title": "PostgREST JWT Secret Configuration Error",
+      "nature": "PostgREST JWT verification failed because jwt_secret is missing or invalid for the target database slice.",
+      "default_hint": "Configure jwt_secret (or SPECTRA_PG__REST__JWT_SECRET) and anon_role for the target database slice.",
+      "causes": [
+        "Omitting jwt_secret under [databases.<name>.rest] or SPECTRA_PG__REST__JWT_SECRET."
+      ],
+      "remediation": [
+        "Configure a strong jwt_secret and explicit anon_role per database slice."
+      ],
+      "verification": "Send a signed JWT to the PostgREST endpoint and confirm HTTP 200.",
+      "related": [],
+      "deprecated_by": null,
+      "order": 60,
+      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0006"
+    },
+    {
+      "code": "PG-CFG-0007",
+      "slug": "pg-cfg-0007",
+      "domain": "cfg",
+      "kind": "error",
+      "severity": "error",
+      "retryable": false,
+      "http_status": 403,
+      "stage": "HTTP 403 (SQL Runner)",
+      "title": "SQL Runner Write Queries Disabled",
+      "nature": "The Admin SQL Runner rejected a write statement because admin.allow_write_queries defaults to false.",
+      "default_hint": "The Admin SQL Runner defaults to read-only. Set admin.allow_write_queries = true only in trusted environments if write execution is required.",
+      "causes": [
+        "Executing INSERT/UPDATE/DELETE/DDL in the read-only SQL Runner."
+      ],
+      "remediation": [
+        "Keep read-only mode in production, or explicitly set admin.allow_write_queries = true in trusted environments."
+      ],
+      "verification": "Check the SQL Runner header label to confirm read-only vs. write-capable status.",
+      "related": [],
+      "deprecated_by": null,
+      "order": 70,
+      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0007"
+    }
+  ]
+}

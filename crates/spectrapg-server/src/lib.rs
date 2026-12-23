@@ -968,6 +968,13 @@ pub async fn handle_admin_request_with_config(
             Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
 
+        (Method::GET, "/api/v1/diagnostics/catalog")
+        | (Method::GET, "/admin/api/v1/diagnostics/catalog") => Ok(json_resp_cors(
+            StatusCode::OK,
+            error_codes::CATALOG_JSON.as_bytes().to_vec(),
+            cors_origin.as_deref(),
+        )),
+
         (Method::GET, "/api/v1/status") | (Method::GET, "/admin/api/v1/status") => {
             let snap = pool.metrics_snapshot();
             let body = serde_json::to_vec(&json!({
@@ -1526,6 +1533,13 @@ pub async fn handle_admin_request_routed_with_config(
             .unwrap_or_default();
             Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
         }
+
+        (Method::GET, "/api/v1/diagnostics/catalog")
+        | (Method::GET, "/admin/api/v1/diagnostics/catalog") => Ok(json_resp_cors(
+            StatusCode::OK,
+            error_codes::CATALOG_JSON.as_bytes().to_vec(),
+            cors_origin.as_deref(),
+        )),
 
         (Method::GET, "/api/v1/status") | (Method::GET, "/admin/api/v1/status") => {
             let dbs = router.database_names();

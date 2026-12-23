@@ -13,6 +13,11 @@ async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|a| a == "--explain") {
+        let code = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
+        let as_json = args.iter().any(|a| a == "--json");
+        std::process::exit(spectrapg_server::error_codes::handle_explain_cli(code, as_json));
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "SpectraPG {} — Standalone-First PGv3 Wire Pooler, Observability Tap & PostgREST Engine\n\n\
@@ -26,7 +31,8 @@ async fn main() -> Result<()> {
                --admin <ADDR>                 Built-in Admin UI & Prometheus API address (default: 0.0.0.0:6433)\n  \
                --rest <ADDR>                  PostgREST HTTP CRUD & RPC address (default: 0.0.0.0:3000)\n  \
                --pool-size <N>                Default max physical backend connections per database (default: 20)\n  \
-               --no-rest                      Disable the PostgREST HTTP endpoint",
+               --no-rest                      Disable the PostgREST HTTP endpoint\n  \
+               --explain <CODE> [--json]      Print canonical diagnostic details for a PG-* code and exit",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
