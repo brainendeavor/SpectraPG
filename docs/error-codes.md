@@ -23,6 +23,12 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 | [`PG-RUN-0003`](#pg-run-0003) | `run` | `error` | `error` | HTTP 403 (SQLSTATE 42501) | PostgreSQL Permission or Row-Level Security Denied |
 | [`PG-RUN-0004`](#pg-run-0004) | `run` | `error` | `error` | HTTP 404 (SQLSTATE 42P01/42703/42883) | PostgreSQL Undefined Table, Column, or Function |
 | [`PG-RUN-0005`](#pg-run-0005) | `run` | `error` | `error` | HTTP 500/504 (Upstream SQL Error) | PostgreSQL Query Execution Error or Statement Timeout |
+| [`PG-ALT-0001`](#pg-alt-0001) | `alt` | `alert` | `warning` | Observability Alert (N+1 Burst) | N+1 Query Burst Detected |
+| [`PG-ALT-0002`](#pg-alt-0002) | `alt` | `alert` | `warning` | Observability Alert (Idle in Tx) | Idle-in-Transaction Bottleneck Detected |
+| [`PG-ALT-0003`](#pg-alt-0003) | `alt` | `alert` | `warning` | Observability Alert (Payload Bloat) | Column Wire Payload Bloat Detected |
+| [`PG-ALT-0004`](#pg-alt-0004) | `alt` | `alert` | `warning` | Observability Alert (Slow Query) | Slow SELECT Query — Shadow EXPLAIN Candidate |
+| [`PG-ALT-0005`](#pg-alt-0005) | `alt` | `alert` | `critical` | Observability Alert (Pool Saturation) | Connection Pool Saturation — Clients Waiting |
+| [`PG-ALT-0006`](#pg-alt-0006) | `alt` | `alert` | `warning` | Observability Alert (Catalog Watcher) | Catalog LISTEN/NOTIFY Watcher Disconnected |
 
 ---
 
@@ -368,4 +374,136 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 **Verification:** Re-run the fixed query and confirm HTTP 200.
 
 **Related:** [`PG-RUN-0001`](https://fullspectra.io/x/err/PG-RUN-0001), [`PG-RUN-0002`](https://fullspectra.io/x/err/PG-RUN-0002)
+
+---
+
+<a id="pg-alt-0001"></a>
+
+### `PG-ALT-0001` — N+1 Query Burst Detected
+
+- **Domain:** `alt` | **Kind:** `alert` | **Severity:** `warning` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Observability Alert (N+1 Burst)
+- **Permalink:** https://fullspectra.io/x/err/PG-ALT-0001
+
+**Nature:** SpectraPG detected repeated identical SELECT statements from the same client within a single transaction or short burst window.
+
+**Common Causes:**
+- GraphQL resolver or ORM lazy-loading executes one SELECT per parent row in a loop.
+
+**Remediation:**
+- Replace per-item SELECT queries with a batched WHERE id = ANY($1) query or DataLoader.
+- Follow the correlated trace_id in SpectraConsole to locate the triggering GraphQL/Fluxcell operation.
+
+**Verification:** Re-run the operation and confirm no new PG-ALT-0001 alert appears in /api/v1/alerts/n-plus-one.
+
+**Related:** [`PG-ALT-0004`](https://fullspectra.io/x/err/PG-ALT-0004)
+
+---
+
+<a id="pg-alt-0002"></a>
+
+### `PG-ALT-0002` — Idle-in-Transaction Bottleneck Detected
+
+- **Domain:** `alt` | **Kind:** `alert` | **Severity:** `warning` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Observability Alert (Idle in Tx)
+- **Permalink:** https://fullspectra.io/x/err/PG-ALT-0002
+
+**Nature:** A client held an open PostgreSQL transaction idle past idle_in_tx_warn_ms, pinning a physical backend connection and blocking transaction pooling.
+
+**Common Causes:**
+- Application performed network I/O, sleep, or slow computation while holding an open database transaction.
+
+**Remediation:**
+- Shorten transaction scope to pure database reads/writes so SpectraPG can return the backend to the pool.
+- Inspect the subsequent_sql and trace_id in SpectraConsole -> Alerts -> Idle in Tx.
+
+**Verification:** Confirm idle_duration_ms drops below threshold and no new PG-ALT-0002 alerts fire.
+
+**Related:** [`PG-ALT-0005`](https://fullspectra.io/x/err/PG-ALT-0005), [`PG-RUN-0001`](https://fullspectra.io/x/err/PG-RUN-0001)
+
+---
+
+<a id="pg-alt-0003"></a>
+
+### `PG-ALT-0003` — Column Wire Payload Bloat Detected
+
+- **Domain:** `alt` | **Kind:** `alert` | **Severity:** `warning` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Observability Alert (Payload Bloat)
+- **Permalink:** https://fullspectra.io/x/err/PG-ALT-0003
+
+**Nature:** A single PostgreSQL DataRow column exceeded bloat_column_warn_bytes (default 64 KB) over the wire.
+
+**Common Causes:**
+- Unprojected SELECT * fetching large JSONB blobs, base64 assets, or full text documents.
+
+**Remediation:**
+- Select explicit columns instead of SELECT *, or offload large binary payloads to object storage.
+
+**Verification:** Re-run the query and confirm column_bytes stays under bloat_column_warn_bytes.
+
+**Related:** [`PG-ALT-0004`](https://fullspectra.io/x/err/PG-ALT-0004)
+
+---
+
+<a id="pg-alt-0004"></a>
+
+### `PG-ALT-0004` — Slow SELECT Query — Shadow EXPLAIN Candidate
+
+- **Domain:** `alt` | **Kind:** `alert` | **Severity:** `warning` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Observability Alert (Slow Query)
+- **Permalink:** https://fullspectra.io/x/err/PG-ALT-0004
+
+**Nature:** A SELECT statement exceeded slow_query_ms (default 100 ms) and was captured as a Shadow EXPLAIN (ANALYZE, BUFFERS) candidate.
+
+**Common Causes:**
+- Missing composite or covering index on filter/join predicates.
+- Stale table statistics or unbounded table scan.
+
+**Remediation:**
+- Execute the candidate explain_sql in SpectraPG SQL Runner (read-only) to inspect buffer hits and scan nodes.
+- Add the appropriate index or tighten query filters.
+
+**Verification:** Confirm query latency drops below slow_query_ms in SpectraPG -> Queries.
+
+**Related:** [`PG-ALT-0001`](https://fullspectra.io/x/err/PG-ALT-0001), [`PG-ALT-0003`](https://fullspectra.io/x/err/PG-ALT-0003), [`PG-RUN-0005`](https://fullspectra.io/x/err/PG-RUN-0005)
+
+---
+
+<a id="pg-alt-0005"></a>
+
+### `PG-ALT-0005` — Connection Pool Saturation — Clients Waiting
+
+- **Domain:** `alt` | **Kind:** `alert` | **Severity:** `critical` | **Retryable:** `true` | **HTTP Status:** `N/A` | **Stage:** Observability Alert (Pool Saturation)
+- **Permalink:** https://fullspectra.io/x/err/PG-ALT-0005
+
+**Nature:** All physical backend connections in a database slice are active and incoming clients are queued waiting for a backend checkout.
+
+**Common Causes:**
+- Traffic spike exceeding pool_size.
+- Long-running queries or idle transactions pinning backend connections.
+
+**Remediation:**
+- Inspect GET /api/v1/pools for waiting_clients and active_backends.
+- Resolve slow queries/idle transactions or tune pool_size within PostgreSQL max_connections.
+
+**Verification:** Confirm waiting_clients returns to 0 in GET /api/v1/pools.
+
+**Related:** [`PG-RUN-0001`](https://fullspectra.io/x/err/PG-RUN-0001), [`PG-ALT-0002`](https://fullspectra.io/x/err/PG-ALT-0002), [`PG-ALT-0004`](https://fullspectra.io/x/err/PG-ALT-0004)
+
+---
+
+<a id="pg-alt-0006"></a>
+
+### `PG-ALT-0006` — Catalog LISTEN/NOTIFY Watcher Disconnected
+
+- **Domain:** `alt` | **Kind:** `alert` | **Severity:** `warning` | **Retryable:** `true` | **HTTP Status:** `N/A` | **Stage:** Observability Alert (Catalog Watcher)
+- **Permalink:** https://fullspectra.io/x/err/PG-ALT-0006
+
+**Nature:** SpectraPG's background pg_catalog LISTEN/NOTIFY schema reload connection failed or dropped and is backing off to reconnect.
+
+**Common Causes:**
+- Upstream PostgreSQL restarted or idle connection was terminated by a network proxy.
+
+**Remediation:**
+- Confirm upstream PostgreSQL is reachable; SpectraPG automatically reconnects with exponential backoff.
+
+**Verification:** Confirm SpectraPG logs report live pg_catalog schema snapshot loaded.
+
+**Related:** [`PG-CFG-0002`](https://fullspectra.io/x/err/PG-CFG-0002), [`PG-REQ-0001`](https://fullspectra.io/x/err/PG-REQ-0001)
 

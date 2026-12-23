@@ -442,6 +442,8 @@ pub struct CorrelationOverview {
 /// Standalone N+1 Query Burst Alert.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NPlusOneAlert {
+    #[serde(default = "default_n_plus_one_code")]
+    pub alert_code: String,
     pub alert_id: u64,
     pub timestamp_ms: u64,
     pub client_id: u64,
@@ -460,6 +462,8 @@ pub struct NPlusOneAlert {
 /// Standalone Idle-in-Transaction Bottleneck Alert.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdleInTxAlert {
+    #[serde(default = "default_idle_in_tx_code")]
+    pub alert_code: String,
     pub alert_id: u64,
     pub timestamp_ms: u64,
     pub client_id: u64,
@@ -475,6 +479,8 @@ pub struct IdleInTxAlert {
 /// Standalone DataRow Payload Bloat Alert.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BloatAlert {
+    #[serde(default = "default_bloat_code")]
+    pub alert_code: String,
     pub alert_id: u64,
     pub timestamp_ms: u64,
     pub statement_hash: String,
@@ -506,6 +512,8 @@ pub struct QueryErrorSnapshot {
 /// Shadow `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` candidate generated for slow `SELECT` queries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShadowExplainCandidate {
+    #[serde(default = "default_slow_query_code")]
+    pub alert_code: String,
     pub id: u64,
     pub timestamp_ms: u64,
     pub statement_hash: String,
@@ -513,6 +521,22 @@ pub struct ShadowExplainCandidate {
     pub explain_sql: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub correlation: Option<CorrelatedContext>,
+}
+
+fn default_n_plus_one_code() -> String {
+    spectrapg_diagnostics::PG_ALT_0001.code.to_string()
+}
+
+fn default_idle_in_tx_code() -> String {
+    spectrapg_diagnostics::PG_ALT_0002.code.to_string()
+}
+
+fn default_bloat_code() -> String {
+    spectrapg_diagnostics::PG_ALT_0003.code.to_string()
+}
+
+fn default_slow_query_code() -> String {
+    spectrapg_diagnostics::PG_ALT_0004.code.to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -1132,6 +1156,7 @@ impl ObservabilityEngine {
                     st.idle_in_tx_alerts.pop_front();
                 }
                 st.idle_in_tx_alerts.push_back(IdleInTxAlert {
+                    alert_code: spectrapg_diagnostics::PG_ALT_0002.code.to_string(),
                     alert_id,
                     timestamp_ms: ev.timestamp_ms,
                     client_id: ev.client_id,
@@ -1158,6 +1183,7 @@ impl ObservabilityEngine {
                     st.bloat_alerts.pop_front();
                 }
                 st.bloat_alerts.push_back(BloatAlert {
+                    alert_code: spectrapg_diagnostics::PG_ALT_0003.code.to_string(),
                     alert_id,
                     timestamp_ms: ev.timestamp_ms,
                     statement_hash: ev.statement_hash.clone(),
@@ -1196,6 +1222,7 @@ impl ObservabilityEngine {
                     st.shadow_explain_candidates.pop_front();
                 }
                 st.shadow_explain_candidates.push_back(ShadowExplainCandidate {
+                    alert_code: spectrapg_diagnostics::PG_ALT_0004.code.to_string(),
                     id,
                     timestamp_ms: ev.timestamp_ms,
                     statement_hash: ev.statement_hash.clone(),
@@ -1545,6 +1572,7 @@ impl ObservabilityEngine {
             let alert_id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let recommendation = build_batch_recommendation(safe_sql);
             let alert = NPlusOneAlert {
+                alert_code: spectrapg_diagnostics::PG_ALT_0001.code.to_string(),
                 alert_id,
                 timestamp_ms: ev.timestamp_ms,
                 client_id: ev.client_id,

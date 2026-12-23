@@ -355,3 +355,129 @@ remediation = [
 verification = "Re-run the fixed query and confirm HTTP 200."
 related = ["PG-RUN-0001", "PG-RUN-0002"]
 order = 350
+
+[[entries]]
+code = "PG-ALT-0001"
+domain = "alt"
+kind = "alert"
+severity = "warning"
+retryable = false
+stage = "Observability Alert (N+1 Burst)"
+title = "N+1 Query Burst Detected"
+nature = "SpectraPG detected repeated identical SELECT statements from the same client within a single transaction or short burst window."
+default_hint = "Batch the repeated lookups into a single query using WHERE id = ANY($1) or a JOIN."
+causes = [
+  "GraphQL resolver or ORM lazy-loading executes one SELECT per parent row in a loop."
+]
+remediation = [
+  "Replace per-item SELECT queries with a batched WHERE id = ANY($1) query or DataLoader.",
+  "Follow the correlated trace_id in SpectraConsole to locate the triggering GraphQL/Fluxcell operation."
+]
+verification = "Re-run the operation and confirm no new PG-ALT-0001 alert appears in /api/v1/alerts/n-plus-one."
+related = ["PG-ALT-0004"]
+order = 610
+
+[[entries]]
+code = "PG-ALT-0002"
+domain = "alt"
+kind = "alert"
+severity = "warning"
+retryable = false
+stage = "Observability Alert (Idle in Tx)"
+title = "Idle-in-Transaction Bottleneck Detected"
+nature = "A client held an open PostgreSQL transaction idle past idle_in_tx_warn_ms, pinning a physical backend connection and blocking transaction pooling."
+default_hint = "Move external HTTP/RPC calls outside BEGIN..COMMIT blocks and commit transactions promptly."
+causes = [
+  "Application performed network I/O, sleep, or slow computation while holding an open database transaction."
+]
+remediation = [
+  "Shorten transaction scope to pure database reads/writes so SpectraPG can return the backend to the pool.",
+  "Inspect the subsequent_sql and trace_id in SpectraConsole -> Alerts -> Idle in Tx."
+]
+verification = "Confirm idle_duration_ms drops below threshold and no new PG-ALT-0002 alerts fire."
+related = ["PG-ALT-0005", "PG-RUN-0001"]
+order = 620
+
+[[entries]]
+code = "PG-ALT-0003"
+domain = "alt"
+kind = "alert"
+severity = "warning"
+retryable = false
+stage = "Observability Alert (Payload Bloat)"
+title = "Column Wire Payload Bloat Detected"
+nature = "A single PostgreSQL DataRow column exceeded bloat_column_warn_bytes (default 64 KB) over the wire."
+default_hint = "Avoid SELECT * on tables with large JSONB/TEXT/BYTEA columns; project only needed fields or paginate."
+causes = [
+  "Unprojected SELECT * fetching large JSONB blobs, base64 assets, or full text documents."
+]
+remediation = [
+  "Select explicit columns instead of SELECT *, or offload large binary payloads to object storage."
+]
+verification = "Re-run the query and confirm column_bytes stays under bloat_column_warn_bytes."
+related = ["PG-ALT-0004"]
+order = 630
+
+[[entries]]
+code = "PG-ALT-0004"
+domain = "alt"
+kind = "alert"
+severity = "warning"
+retryable = false
+stage = "Observability Alert (Slow Query)"
+title = "Slow SELECT Query — Shadow EXPLAIN Candidate"
+nature = "A SELECT statement exceeded slow_query_ms (default 100 ms) and was captured as a Shadow EXPLAIN (ANALYZE, BUFFERS) candidate."
+default_hint = "Run the generated EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) query in SpectraPG SQL Runner to inspect sequential scans or missing indexes."
+causes = [
+  "Missing composite or covering index on filter/join predicates.",
+  "Stale table statistics or unbounded table scan."
+]
+remediation = [
+  "Execute the candidate explain_sql in SpectraPG SQL Runner (read-only) to inspect buffer hits and scan nodes.",
+  "Add the appropriate index or tighten query filters."
+]
+verification = "Confirm query latency drops below slow_query_ms in SpectraPG -> Queries."
+related = ["PG-ALT-0001", "PG-ALT-0003", "PG-RUN-0005"]
+order = 640
+
+[[entries]]
+code = "PG-ALT-0005"
+domain = "alt"
+kind = "alert"
+severity = "critical"
+retryable = true
+stage = "Observability Alert (Pool Saturation)"
+title = "Connection Pool Saturation — Clients Waiting"
+nature = "All physical backend connections in a database slice are active and incoming clients are queued waiting for a backend checkout."
+default_hint = "Check for PG-ALT-0002 (idle-in-tx) or PG-ALT-0004 (slow queries) holding backends, or increase pool_size."
+causes = [
+  "Traffic spike exceeding pool_size.",
+  "Long-running queries or idle transactions pinning backend connections."
+]
+remediation = [
+  "Inspect GET /api/v1/pools for waiting_clients and active_backends.",
+  "Resolve slow queries/idle transactions or tune pool_size within PostgreSQL max_connections."
+]
+verification = "Confirm waiting_clients returns to 0 in GET /api/v1/pools."
+related = ["PG-RUN-0001", "PG-ALT-0002", "PG-ALT-0004"]
+order = 650
+
+[[entries]]
+code = "PG-ALT-0006"
+domain = "alt"
+kind = "alert"
+severity = "warning"
+retryable = true
+stage = "Observability Alert (Catalog Watcher)"
+title = "Catalog LISTEN/NOTIFY Watcher Disconnected"
+nature = "SpectraPG's background pg_catalog LISTEN/NOTIFY schema reload connection failed or dropped and is backing off to reconnect."
+default_hint = "Verify upstream PostgreSQL connectivity; cached PostgREST schemas continue serving until reconnect succeeds."
+causes = [
+  "Upstream PostgreSQL restarted or idle connection was terminated by a network proxy."
+]
+remediation = [
+  "Confirm upstream PostgreSQL is reachable; SpectraPG automatically reconnects with exponential backoff."
+]
+verification = "Confirm SpectraPG logs report live pg_catalog schema snapshot loaded."
+related = ["PG-CFG-0002", "PG-REQ-0001"]
+order = 660
