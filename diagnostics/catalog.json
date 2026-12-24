@@ -6,7 +6,7 @@
   "site_id": "spectrapg.dev",
   "canonical_base_url": "https://spectrapg.dev",
   "canonical_path": "/docs/errors",
-  "switchboard_base_url": "https://fullspectra.io/x/err",
+  "switchboard_base_url": "https://fullspectra.io/~/err",
   "repo_doc_url": "https://github.com/brainendeavor/SpectraPG/blob/main/docs/error-codes.md",
   "entries": [
     {
@@ -35,7 +35,7 @@
       ],
       "deprecated_by": null,
       "order": 10,
-      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0001"
+      "docs_url": "https://fullspectra.io/~/err/PG-CFG-0001"
     },
     {
       "code": "PG-CFG-0002",
@@ -60,7 +60,7 @@
       "related": [],
       "deprecated_by": null,
       "order": 20,
-      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0002"
+      "docs_url": "https://fullspectra.io/~/err/PG-CFG-0002"
     },
     {
       "code": "PG-CFG-0003",
@@ -86,7 +86,7 @@
       ],
       "deprecated_by": null,
       "order": 30,
-      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0003"
+      "docs_url": "https://fullspectra.io/~/err/PG-CFG-0003"
     },
     {
       "code": "PG-CFG-0004",
@@ -112,7 +112,7 @@
       ],
       "deprecated_by": null,
       "order": 40,
-      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0004"
+      "docs_url": "https://fullspectra.io/~/err/PG-CFG-0004"
     },
     {
       "code": "PG-CFG-0005",
@@ -136,7 +136,7 @@
       "related": [],
       "deprecated_by": null,
       "order": 50,
-      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0005"
+      "docs_url": "https://fullspectra.io/~/err/PG-CFG-0005"
     },
     {
       "code": "PG-CFG-0006",
@@ -160,7 +160,7 @@
       "related": [],
       "deprecated_by": null,
       "order": 60,
-      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0006"
+      "docs_url": "https://fullspectra.io/~/err/PG-CFG-0006"
     },
     {
       "code": "PG-CFG-0007",
@@ -184,7 +184,7 @@
       "related": [],
       "deprecated_by": null,
       "order": 70,
-      "docs_url": "https://fullspectra.io/x/err/PG-CFG-0007"
+      "docs_url": "https://fullspectra.io/~/err/PG-CFG-0007"
     },
     {
       "code": "PG-AUTH-0001",
@@ -211,7 +211,7 @@
       ],
       "deprecated_by": null,
       "order": 110,
-      "docs_url": "https://fullspectra.io/x/err/PG-AUTH-0001"
+      "docs_url": "https://fullspectra.io/~/err/PG-AUTH-0001"
     },
     {
       "code": "PG-REQ-0001",
@@ -240,7 +240,7 @@
       ],
       "deprecated_by": null,
       "order": 210,
-      "docs_url": "https://fullspectra.io/x/err/PG-REQ-0001"
+      "docs_url": "https://fullspectra.io/~/err/PG-REQ-0001"
     },
     {
       "code": "PG-REQ-0002",
@@ -267,7 +267,7 @@
       ],
       "deprecated_by": null,
       "order": 220,
-      "docs_url": "https://fullspectra.io/x/err/PG-REQ-0002"
+      "docs_url": "https://fullspectra.io/~/err/PG-REQ-0002"
     },
     {
       "code": "PG-REQ-0003",
@@ -296,7 +296,7 @@
       ],
       "deprecated_by": null,
       "order": 230,
-      "docs_url": "https://fullspectra.io/x/err/PG-REQ-0003"
+      "docs_url": "https://fullspectra.io/~/err/PG-REQ-0003"
     },
     {
       "code": "PG-RUN-0001",
@@ -325,7 +325,7 @@
       ],
       "deprecated_by": null,
       "order": 310,
-      "docs_url": "https://fullspectra.io/x/err/PG-RUN-0001"
+      "docs_url": "https://fullspectra.io/~/err/PG-RUN-0001"
     },
     {
       "code": "PG-RUN-0002",
@@ -353,7 +353,7 @@
       ],
       "deprecated_by": null,
       "order": 320,
-      "docs_url": "https://fullspectra.io/x/err/PG-RUN-0002"
+      "docs_url": "https://fullspectra.io/~/err/PG-RUN-0002"
     },
     {
       "code": "PG-RUN-0003",
@@ -381,7 +381,7 @@
       ],
       "deprecated_by": null,
       "order": 330,
-      "docs_url": "https://fullspectra.io/x/err/PG-RUN-0003"
+      "docs_url": "https://fullspectra.io/~/err/PG-RUN-0003"
     },
     {
       "code": "PG-RUN-0004",
@@ -408,7 +408,7 @@
       ],
       "deprecated_by": null,
       "order": 340,
-      "docs_url": "https://fullspectra.io/x/err/PG-RUN-0004"
+      "docs_url": "https://fullspectra.io/~/err/PG-RUN-0004"
     },
     {
       "code": "PG-RUN-0005",
@@ -437,7 +437,7 @@
       ],
       "deprecated_by": null,
       "order": 350,
-      "docs_url": "https://fullspectra.io/x/err/PG-RUN-0005"
+      "docs_url": "https://fullspectra.io/~/err/PG-RUN-0005"
     },
     {
       "code": "PG-SEC-0001",
@@ -466,7 +466,7 @@
       ],
       "deprecated_by": null,
       "order": 510,
-      "docs_url": "https://fullspectra.io/x/err/PG-SEC-0001"
+      "docs_url": "https://fullspectra.io/~/err/PG-SEC-0001"
     },
     {
       "code": "PG-SEC-0002",
@@ -493,7 +493,7 @@
       ],
       "deprecated_by": null,
       "order": 520,
-      "docs_url": "https://fullspectra.io/x/err/PG-SEC-0002"
+      "docs_url": "https://fullspectra.io/~/err/PG-SEC-0002"
     },
     {
       "code": "PG-SEC-0003",
@@ -521,7 +521,7 @@
       ],
       "deprecated_by": null,
       "order": 530,
-      "docs_url": "https://fullspectra.io/x/err/PG-SEC-0003"
+      "docs_url": "https://fullspectra.io/~/err/PG-SEC-0003"
     },
     {
       "code": "PG-SEC-0004",
@@ -550,7 +550,7 @@
       ],
       "deprecated_by": null,
       "order": 540,
-      "docs_url": "https://fullspectra.io/x/err/PG-SEC-0004"
+      "docs_url": "https://fullspectra.io/~/err/PG-SEC-0004"
     },
     {
       "code": "PG-SEC-0005",
@@ -576,7 +576,7 @@
       ],
       "deprecated_by": null,
       "order": 550,
-      "docs_url": "https://fullspectra.io/x/err/PG-SEC-0005"
+      "docs_url": "https://fullspectra.io/~/err/PG-SEC-0005"
     },
     {
       "code": "PG-SEC-0006",
@@ -604,7 +604,7 @@
       ],
       "deprecated_by": null,
       "order": 560,
-      "docs_url": "https://fullspectra.io/x/err/PG-SEC-0006"
+      "docs_url": "https://fullspectra.io/~/err/PG-SEC-0006"
     },
     {
       "code": "PG-SEC-0007",
@@ -630,7 +630,7 @@
       ],
       "deprecated_by": null,
       "order": 570,
-      "docs_url": "https://fullspectra.io/x/err/PG-SEC-0007"
+      "docs_url": "https://fullspectra.io/~/err/PG-SEC-0007"
     },
     {
       "code": "PG-ALT-0001",
@@ -657,7 +657,7 @@
       ],
       "deprecated_by": null,
       "order": 610,
-      "docs_url": "https://fullspectra.io/x/err/PG-ALT-0001"
+      "docs_url": "https://fullspectra.io/~/err/PG-ALT-0001"
     },
     {
       "code": "PG-ALT-0002",
@@ -685,7 +685,7 @@
       ],
       "deprecated_by": null,
       "order": 620,
-      "docs_url": "https://fullspectra.io/x/err/PG-ALT-0002"
+      "docs_url": "https://fullspectra.io/~/err/PG-ALT-0002"
     },
     {
       "code": "PG-ALT-0003",
@@ -711,7 +711,7 @@
       ],
       "deprecated_by": null,
       "order": 630,
-      "docs_url": "https://fullspectra.io/x/err/PG-ALT-0003"
+      "docs_url": "https://fullspectra.io/~/err/PG-ALT-0003"
     },
     {
       "code": "PG-ALT-0004",
@@ -741,7 +741,7 @@
       ],
       "deprecated_by": null,
       "order": 640,
-      "docs_url": "https://fullspectra.io/x/err/PG-ALT-0004"
+      "docs_url": "https://fullspectra.io/~/err/PG-ALT-0004"
     },
     {
       "code": "PG-ALT-0005",
@@ -771,7 +771,7 @@
       ],
       "deprecated_by": null,
       "order": 650,
-      "docs_url": "https://fullspectra.io/x/err/PG-ALT-0005"
+      "docs_url": "https://fullspectra.io/~/err/PG-ALT-0005"
     },
     {
       "code": "PG-ALT-0006",
@@ -798,7 +798,7 @@
       ],
       "deprecated_by": null,
       "order": 660,
-      "docs_url": "https://fullspectra.io/x/err/PG-ALT-0006"
+      "docs_url": "https://fullspectra.io/~/err/PG-ALT-0006"
     }
   ]
 }

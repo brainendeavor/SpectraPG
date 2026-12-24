@@ -2,7 +2,35 @@ use serde_json::{json, Map, Value};
 
 include!(concat!(env!("OUT_DIR"), "/diagnostics_generated.rs"));
 
+pub const ENV_DOCS_BASE_URL: &str = "SPECTRA_DOCS_BASE_URL";
+pub const DEFAULT_DOCS_BASE_URL: &str = "https://fullspectra.io/~";
 pub const DOCS_BASE_URL: &str = SWITCHBOARD_BASE_URL;
+
+pub fn resolve_docs_url_from_base(base: &str, code: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    let effective = if trimmed.is_empty() {
+        DEFAULT_DOCS_BASE_URL
+    } else {
+        trimmed
+    };
+    if effective.ends_with("/err") {
+        format!("{}/{}", effective, code)
+    } else {
+        format!("{}/err/{}", effective, code)
+    }
+}
+
+pub fn docs_base_url() -> String {
+    std::env::var(ENV_DOCS_BASE_URL)
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_DOCS_BASE_URL.to_string())
+}
+
+pub fn resolve_docs_url(code: &str) -> String {
+    resolve_docs_url_from_base(&docs_base_url(), code)
+}
 pub const HEADER_DIAGNOSTIC_SCHEMA: &str = "x-spectra-diagnostic-schema";
 pub const HEADER_ERROR_CODE: &str = "x-spectra-error-code";
 pub const HEADER_TRACE_ID: &str = "x-spectra-trace-id";
@@ -67,7 +95,7 @@ impl DiagnosticEnvelope {
 
     pub fn pg_wire_hint(&self) -> String {
         let hint = self.hint.as_deref().unwrap_or(self.def.default_hint);
-        format!("{} — {}", hint, self.def.docs_url)
+        format!("{} — {}", hint, self.def.docs_url())
     }
 
     pub fn to_diagnostic_value(&self) -> Value {
@@ -92,7 +120,7 @@ impl DiagnosticEnvelope {
         diag.insert("hlc".into(), json!(self.hlc));
         diag.insert("context".into(), self.context.clone().unwrap_or(Value::Null));
         diag.insert("related".into(), json!(self.def.related));
-        diag.insert("docs_url".into(), json!(self.def.docs_url));
+        diag.insert("docs_url".into(), json!(self.def.docs_url()));
         Value::Object(diag)
     }
 
@@ -114,7 +142,7 @@ pub fn batch_envelope(envelopes: &[DiagnosticEnvelope]) -> Value {
 
 impl DiagnosticDef {
     pub fn docs_url(&self) -> String {
-        self.docs_url.to_string()
+        resolve_docs_url(self.code)
     }
 
     pub fn envelope(&'static self, message: impl Into<String>) -> DiagnosticEnvelope {
@@ -132,7 +160,7 @@ impl DiagnosticDef {
     pub fn format_cli(&self, detail: impl std::fmt::Display) -> String {
         format!(
             "[{}] {}: {} — {} (Docs: {})",
-            self.code, self.title, detail, self.default_hint, self.docs_url
+            self.code, self.title, detail, self.default_hint, self.docs_url()
         )
     }
 
@@ -148,7 +176,7 @@ impl DiagnosticDef {
             "title": self.title,
             "message": message.into(),
             "hint": hint.unwrap_or(self.default_hint),
-            "docs_url": self.docs_url,
+            "docs_url": self.docs_url(),
         })
     }
 
@@ -174,7 +202,7 @@ impl DiagnosticDef {
                 "verification": self.verification,
                 "related": self.related,
                 "deprecated_by": self.deprecated_by,
-                "docs_url": self.docs_url,
+                "docs_url": self.docs_url(),
             }
         })
     }
@@ -189,7 +217,7 @@ impl DiagnosticDef {
         if let Some(status) = self.http_status {
             out.push_str(&format!("HTTP Status: {}\n", status));
         }
-        out.push_str(&format!("Permalink: {}\n", self.docs_url));
+        out.push_str(&format!("Permalink: {}\n", self.docs_url()));
         if let Some(dep) = self.deprecated_by {
             out.push_str(&format!("Deprecated By: {}\n", dep));
         }
@@ -254,7 +282,7 @@ mod tests {
         assert_eq!(entries.len(), ALL_DIAGNOSTICS.len());
         assert_eq!(
             PG_CFG_0001.docs_url(),
-            "https://fullspectra.io/x/err/PG-CFG-0001"
+            "https://fullspectra.io/~/err/PG-CFG-0001"
         );
     }
 
@@ -274,7 +302,7 @@ mod tests {
             env.pg_wire_detail(),
             "code=PG-CFG-0004 trace_id=0194b8c2-7f1a-7e30-8a11-9c4d2e5f6a7b schema=spectra.diagnostic/v1"
         );
-        assert!(env.pg_wire_hint().contains("https://fullspectra.io/x/err/PG-CFG-0004"));
+        assert!(env.pg_wire_hint().contains("https://fullspectra.io/~/err/PG-CFG-0004"));
         let json_val = env.to_json();
         assert_eq!(json_val["schema"], "spectra.diagnostic/v1");
         assert_eq!(json_val["diagnostic"]["code"], "PG-CFG-0004");

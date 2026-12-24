@@ -1,7 +1,7 @@
 <!-- GENERATED FROM ../../diagnostics/catalog.toml — DO NOT EDIT BY HAND -->
 # SpectraPG Diagnostic & Error Code Reference
 
-Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG** (`PG-*`). Every code has an immutable permalink under `https://fullspectra.io/x/err/<CODE>`.
+Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG** (`PG-*`). Every code has an immutable permalink under `https://fullspectra.io/~/err/<CODE>`.
 
 ## Quick-Reference Index
 
@@ -44,7 +44,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-CFG-0001` — Admin API Token Required or Invalid
 
 - **Domain:** `cfg` | **Kind:** `error` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `HTTP 401` | **Stage:** HTTP 401 (Admin API)
-- **Permalink:** https://fullspectra.io/x/err/PG-CFG-0001
+- **Permalink:** https://fullspectra.io/~/err/PG-CFG-0001
 
 **Nature:** SpectraPG rejected a request to :6433 /api/v1/* with HTTP 401 Unauthorized because SPECTRA_PG_ADMIN_TOKEN is active and the caller's Bearer token was missing or mismatched.
 
@@ -57,7 +57,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Open SpectraPG -> Pools & Cache in SpectraConsole and confirm pool metrics load.
 
-**Related:** [`SC-CFG-0001`](https://fullspectra.io/x/err/SC-CFG-0001), [`SC-CFG-0002`](https://fullspectra.io/x/err/SC-CFG-0002)
+**Related:** [`SC-CFG-0001`](https://fullspectra.io/~/err/SC-CFG-0001), [`SC-CFG-0002`](https://fullspectra.io/~/err/SC-CFG-0002)
 
 ---
 
@@ -66,7 +66,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-CFG-0002` — Invalid or Missing Upstream Database URL
 
 - **Domain:** `cfg` | **Kind:** `error` | **Severity:** `critical` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Startup (Pool Init)
-- **Permalink:** https://fullspectra.io/x/err/PG-CFG-0002
+- **Permalink:** https://fullspectra.io/~/err/PG-CFG-0002
 
 **Nature:** SpectraPG could not parse or connect to the upstream PostgreSQL URL.
 
@@ -86,7 +86,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-CFG-0003` — Invalid Multi-Database Identifier
 
 - **Domain:** `cfg` | **Kind:** `error` | **Severity:** `critical` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Startup (Validation)
-- **Permalink:** https://fullspectra.io/x/err/PG-CFG-0003
+- **Permalink:** https://fullspectra.io/~/err/PG-CFG-0003
 
 **Nature:** A configured database slice name in spectra-pg.toml is empty or uses the forbidden wildcard '*'.
 
@@ -98,7 +98,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Restart SpectraPG and confirm all expected database names appear in /api/v1/status.
 
-**Related:** [`PG-CFG-0004`](https://fullspectra.io/x/err/PG-CFG-0004)
+**Related:** [`PG-CFG-0004`](https://fullspectra.io/~/err/PG-CFG-0004)
 
 ---
 
@@ -107,7 +107,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-CFG-0004` — Missing Explicit Database Selector
 
 - **Domain:** `cfg` | **Kind:** `error` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `HTTP 400` | **Stage:** HTTP 400 (Multi-DB API)
-- **Permalink:** https://fullspectra.io/x/err/PG-CFG-0004
+- **Permalink:** https://fullspectra.io/~/err/PG-CFG-0004
 
 **Nature:** A multi-database SpectraPG instance received an Admin or PostgREST request without specifying which database slice to target.
 
@@ -119,7 +119,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Re-issue the request with ?db=<name> and verify HTTP 200.
 
-**Related:** [`PG-CFG-0003`](https://fullspectra.io/x/err/PG-CFG-0003)
+**Related:** [`PG-CFG-0003`](https://fullspectra.io/~/err/PG-CFG-0003)
 
 ---
 
@@ -128,7 +128,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-CFG-0005` — Invalid TOML Configuration
 
 - **Domain:** `cfg` | **Kind:** `error` | **Severity:** `critical` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Startup (Config Parse)
-- **Permalink:** https://fullspectra.io/x/err/PG-CFG-0005
+- **Permalink:** https://fullspectra.io/~/err/PG-CFG-0005
 
 **Nature:** spectra-pg.toml failed TOML syntax or schema parsing.
 
@@ -147,7 +147,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-CFG-0006` — PostgREST JWT Secret Configuration Error
 
 - **Domain:** `cfg` | **Kind:** `error` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `HTTP 401` | **Stage:** Startup / REST Auth
-- **Permalink:** https://fullspectra.io/x/err/PG-CFG-0006
+- **Permalink:** https://fullspectra.io/~/err/PG-CFG-0006
 
 **Nature:** PostgREST JWT verification failed because jwt_secret is missing or invalid for the target database slice.
 
@@ -166,7 +166,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-CFG-0007` — SQL Runner Write Queries Disabled
 
 - **Domain:** `cfg` | **Kind:** `error` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `HTTP 403` | **Stage:** HTTP 403 (SQL Runner)
-- **Permalink:** https://fullspectra.io/x/err/PG-CFG-0007
+- **Permalink:** https://fullspectra.io/~/err/PG-CFG-0007
 
 **Nature:** The Admin SQL Runner rejected a write statement because admin.allow_write_queries defaults to false.
 
@@ -185,7 +185,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-AUTH-0001` — PostgreSQL Wire Role Not Permitted
 
 - **Domain:** `auth` | **Kind:** `error` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** PGv3 Wire (SQLSTATE 28000)
-- **Permalink:** https://fullspectra.io/x/err/PG-AUTH-0001
+- **Permalink:** https://fullspectra.io/~/err/PG-AUTH-0001
 
 **Nature:** SpectraPG rejected a client PGv3 StartupMessage because the requested PostgreSQL user is not in the configured allowed_users list.
 
@@ -197,7 +197,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Connect via psql using an allowed role and confirm Startup completes.
 
-**Related:** [`PG-CFG-0002`](https://fullspectra.io/x/err/PG-CFG-0002), [`PG-REQ-0003`](https://fullspectra.io/x/err/PG-REQ-0003)
+**Related:** [`PG-CFG-0002`](https://fullspectra.io/~/err/PG-CFG-0002), [`PG-REQ-0003`](https://fullspectra.io/~/err/PG-REQ-0003)
 
 ---
 
@@ -206,7 +206,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-REQ-0001` — PostgREST Query Compilation or Schema Validation Error
 
 - **Domain:** `req` | **Kind:** `error` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `HTTP 400` | **Stage:** HTTP 400 (PostgREST Compile)
-- **Permalink:** https://fullspectra.io/x/err/PG-REQ-0001
+- **Permalink:** https://fullspectra.io/~/err/PG-REQ-0001
 
 **Nature:** SpectraPG's PostgREST compiler rejected the query because of an unknown column, missing foreign-key relationship for resource embedding, or malformed filter/payload.
 
@@ -221,7 +221,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Re-issue the PostgREST request with valid column/FK names and confirm HTTP 200.
 
-**Related:** [`PG-RUN-0004`](https://fullspectra.io/x/err/PG-RUN-0004)
+**Related:** [`PG-RUN-0004`](https://fullspectra.io/~/err/PG-RUN-0004)
 
 ---
 
@@ -230,7 +230,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-REQ-0002` — PostgreSQL v3.0 Wire Protocol Framing Error
 
 - **Domain:** `req` | **Kind:** `error` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** PGv3 Wire (SQLSTATE 08P01)
-- **Permalink:** https://fullspectra.io/x/err/PG-REQ-0002
+- **Permalink:** https://fullspectra.io/~/err/PG-REQ-0002
 
 **Nature:** SpectraPG received a malformed PostgreSQL v3.0 wire frame or unsupported startup protocol version.
 
@@ -243,7 +243,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Connect with psql and execute SELECT 1.
 
-**Related:** [`PG-AUTH-0001`](https://fullspectra.io/x/err/PG-AUTH-0001)
+**Related:** [`PG-AUTH-0001`](https://fullspectra.io/~/err/PG-AUTH-0001)
 
 ---
 
@@ -252,7 +252,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-REQ-0003` — Unconfigured PostgreSQL Database Slice
 
 - **Domain:** `req` | **Kind:** `error` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `HTTP 404` | **Stage:** PGv3 3D000 / HTTP 404 (Multi-DB)
-- **Permalink:** https://fullspectra.io/x/err/PG-REQ-0003
+- **Permalink:** https://fullspectra.io/~/err/PG-REQ-0003
 
 **Nature:** The requested database name is not configured in SpectraPG's isolated database registry (wildcards and implicit fallbacks are forbidden).
 
@@ -266,7 +266,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Retry targeting the configured database name and confirm connection succeeds.
 
-**Related:** [`PG-CFG-0003`](https://fullspectra.io/x/err/PG-CFG-0003), [`PG-CFG-0004`](https://fullspectra.io/x/err/PG-CFG-0004)
+**Related:** [`PG-CFG-0003`](https://fullspectra.io/~/err/PG-CFG-0003), [`PG-CFG-0004`](https://fullspectra.io/~/err/PG-CFG-0004)
 
 ---
 
@@ -275,7 +275,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-RUN-0001` — PostgreSQL Connection Pool Exhausted or Upstream Unreachable
 
 - **Domain:** `run` | **Kind:** `error` | **Severity:** `critical` | **Retryable:** `true` | **HTTP Status:** `HTTP 503` | **Stage:** HTTP 503 / SQLSTATE 53300 (Pool)
-- **Permalink:** https://fullspectra.io/x/err/PG-RUN-0001
+- **Permalink:** https://fullspectra.io/~/err/PG-RUN-0001
 
 **Nature:** SpectraPG could not check out a physical backend connection or the upstream PostgreSQL server rejected/dropped the connection.
 
@@ -289,7 +289,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm waiting_clients returns to 0 in GET /api/v1/pools.
 
-**Related:** [`PG-CFG-0002`](https://fullspectra.io/x/err/PG-CFG-0002), [`PG-RUN-0005`](https://fullspectra.io/x/err/PG-RUN-0005)
+**Related:** [`PG-CFG-0002`](https://fullspectra.io/~/err/PG-CFG-0002), [`PG-RUN-0005`](https://fullspectra.io/~/err/PG-RUN-0005)
 
 ---
 
@@ -298,7 +298,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-RUN-0002` — PostgreSQL Integrity Constraint Violation
 
 - **Domain:** `run` | **Kind:** `error` | **Severity:** `warning` | **Retryable:** `false` | **HTTP Status:** `HTTP 409` | **Stage:** HTTP 409 (SQLSTATE 23*)
-- **Permalink:** https://fullspectra.io/x/err/PG-RUN-0002
+- **Permalink:** https://fullspectra.io/~/err/PG-RUN-0002
 
 **Nature:** Upstream PostgreSQL rejected the write because of a unique, foreign-key, check, or not-null constraint violation (SQLSTATE class 23).
 
@@ -312,7 +312,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Retry with a valid payload and confirm HTTP 200/201.
 
-**Related:** [`PG-REQ-0001`](https://fullspectra.io/x/err/PG-REQ-0001)
+**Related:** [`PG-REQ-0001`](https://fullspectra.io/~/err/PG-REQ-0001)
 
 ---
 
@@ -321,7 +321,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-RUN-0003` — PostgreSQL Permission or Row-Level Security Denied
 
 - **Domain:** `run` | **Kind:** `error` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `HTTP 403` | **Stage:** HTTP 403 (SQLSTATE 42501)
-- **Permalink:** https://fullspectra.io/x/err/PG-RUN-0003
+- **Permalink:** https://fullspectra.io/~/err/PG-RUN-0003
 
 **Nature:** Upstream PostgreSQL denied the operation due to insufficient table/schema privileges or a Row-Level Security (RLS) policy violation (SQLSTATE 42501).
 
@@ -335,7 +335,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Retry with an authorized JWT/role and confirm HTTP 200.
 
-**Related:** [`PG-CFG-0006`](https://fullspectra.io/x/err/PG-CFG-0006)
+**Related:** [`PG-CFG-0006`](https://fullspectra.io/~/err/PG-CFG-0006)
 
 ---
 
@@ -344,7 +344,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-RUN-0004` — PostgreSQL Undefined Table, Column, or Function
 
 - **Domain:** `run` | **Kind:** `error` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `HTTP 404` | **Stage:** HTTP 404 (SQLSTATE 42P01/42703/42883)
-- **Permalink:** https://fullspectra.io/x/err/PG-RUN-0004
+- **Permalink:** https://fullspectra.io/~/err/PG-RUN-0004
 
 **Nature:** Upstream PostgreSQL reported that the referenced relation, column, or RPC function does not exist in the target schema.
 
@@ -357,7 +357,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm the table appears in GET /openapi.json and retry the query.
 
-**Related:** [`PG-REQ-0001`](https://fullspectra.io/x/err/PG-REQ-0001)
+**Related:** [`PG-REQ-0001`](https://fullspectra.io/~/err/PG-REQ-0001)
 
 ---
 
@@ -366,7 +366,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-RUN-0005` — PostgreSQL Query Execution Error or Statement Timeout
 
 - **Domain:** `run` | **Kind:** `error` | **Severity:** `error` | **Retryable:** `true` | **HTTP Status:** `HTTP 500` | **Stage:** HTTP 500/504 (Upstream SQL Error)
-- **Permalink:** https://fullspectra.io/x/err/PG-RUN-0005
+- **Permalink:** https://fullspectra.io/~/err/PG-RUN-0005
 
 **Nature:** Upstream PostgreSQL returned an execution error or cancelled the query due to statement_timeout (SQLSTATE 57014).
 
@@ -380,7 +380,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Re-run the fixed query and confirm HTTP 200.
 
-**Related:** [`PG-RUN-0001`](https://fullspectra.io/x/err/PG-RUN-0001), [`PG-RUN-0002`](https://fullspectra.io/x/err/PG-RUN-0002)
+**Related:** [`PG-RUN-0001`](https://fullspectra.io/~/err/PG-RUN-0001), [`PG-RUN-0002`](https://fullspectra.io/~/err/PG-RUN-0002)
 
 ---
 
@@ -389,7 +389,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-SEC-0001` — PGv3 Wire Disallowed User Rejected
 
 - **Domain:** `sec` | **Kind:** `alert` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** PGv3 Wire Security Detection (V1)
-- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0001
+- **Permalink:** https://fullspectra.io/~/err/PG-SEC-0001
 
 **Nature:** A PGv3 wire client on :6432 attempted to connect as a user not listed in [databases.<name>].allowed_users and was rejected with FATAL 28000.
 
@@ -403,7 +403,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm wire_auth_rejected stops incrementing in GET /api/v1/security/detections.
 
-**Related:** [`PG-AUTH-0001`](https://fullspectra.io/x/err/PG-AUTH-0001), [`PG-SEC-0002`](https://fullspectra.io/x/err/PG-SEC-0002)
+**Related:** [`PG-AUTH-0001`](https://fullspectra.io/~/err/PG-AUTH-0001), [`PG-SEC-0002`](https://fullspectra.io/~/err/PG-SEC-0002)
 
 ---
 
@@ -412,7 +412,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-SEC-0002` — PGv3 Wire Unconfigured Database Rejected
 
 - **Domain:** `sec` | **Kind:** `alert` | **Severity:** `warning` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** PGv3 Wire Security Detection (V1)
-- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0002
+- **Permalink:** https://fullspectra.io/~/err/PG-SEC-0002
 
 **Nature:** A PGv3 wire client requested a database name not configured in SpectraPG and was rejected with FATAL 3D000.
 
@@ -424,7 +424,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm wire_unknown_database remains 0 under normal traffic.
 
-**Related:** [`PG-CFG-0003`](https://fullspectra.io/x/err/PG-CFG-0003), [`PG-SEC-0001`](https://fullspectra.io/x/err/PG-SEC-0001)
+**Related:** [`PG-CFG-0003`](https://fullspectra.io/~/err/PG-CFG-0003), [`PG-SEC-0001`](https://fullspectra.io/~/err/PG-SEC-0001)
 
 ---
 
@@ -433,7 +433,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-SEC-0003` — PostgREST Expired or Not-Yet-Valid JWT Rejected
 
 - **Domain:** `sec` | **Kind:** `alert` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `HTTP 401` | **Stage:** PostgREST Security Detection (V5)
-- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0003
+- **Permalink:** https://fullspectra.io/~/err/PG-SEC-0003
 
 **Nature:** spectrapg-rest rejected a Bearer JWT whose exp claim was in the past or nbf claim was in the future (outside the 60s clock skew leeway).
 
@@ -446,7 +446,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm valid, non-expired JWTs succeed and expired tokens are rejected.
 
-**Related:** [`PG-CFG-0006`](https://fullspectra.io/x/err/PG-CFG-0006), [`PG-SEC-0004`](https://fullspectra.io/x/err/PG-SEC-0004)
+**Related:** [`PG-CFG-0006`](https://fullspectra.io/~/err/PG-CFG-0006), [`PG-SEC-0004`](https://fullspectra.io/~/err/PG-SEC-0004)
 
 ---
 
@@ -455,7 +455,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-SEC-0004` — PostgREST Privileged Superuser Role Blocked
 
 - **Domain:** `sec` | **Kind:** `alert` | **Severity:** `critical` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** PostgREST Security Detection (V5)
-- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0004
+- **Permalink:** https://fullspectra.io/~/err/PG-SEC-0004
 
 **Nature:** spectrapg-rest blocked a JWT or X-Spectra-Role header attempting to execute SET LOCAL role with a privileged database superuser role (such as postgres, rds_superuser, or supabase_admin).
 
@@ -469,7 +469,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm rest_denied_role_attempts remains 0 and RLS executes under least-privilege roles.
 
-**Related:** [`PG-SEC-0003`](https://fullspectra.io/x/err/PG-SEC-0003), [`PG-SEC-0005`](https://fullspectra.io/x/err/PG-SEC-0005)
+**Related:** [`PG-SEC-0003`](https://fullspectra.io/~/err/PG-SEC-0003), [`PG-SEC-0005`](https://fullspectra.io/~/err/PG-SEC-0005)
 
 ---
 
@@ -478,7 +478,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-SEC-0005` — PostgREST Gateway-Trusted Direct Bypass Suspected
 
 - **Domain:** `sec` | **Kind:** `alert` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** PostgREST Security Detection (V5)
-- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0005
+- **Permalink:** https://fullspectra.io/~/err/PG-SEC-0005
 
 **Nature:** A PostgREST request in Gateway-Trusted Mode (empty jwt_secret) arrived without an x-spectra-request-id header, indicating it may have bypassed SpectraGQL.
 
@@ -490,7 +490,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm all PostgREST traffic arrives via SpectraGQL with x-spectra-request-id.
 
-**Related:** [`PG-SEC-0004`](https://fullspectra.io/x/err/PG-SEC-0004)
+**Related:** [`PG-SEC-0004`](https://fullspectra.io/~/err/PG-SEC-0004)
 
 ---
 
@@ -499,7 +499,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-SEC-0006` — Unauthorized SpectraPG Admin API Request
 
 - **Domain:** `sec` | **Kind:** `alert` | **Severity:** `error` | **Retryable:** `false` | **HTTP Status:** `HTTP 401` | **Stage:** Control-Plane Security Detection (V10)
-- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0006
+- **Permalink:** https://fullspectra.io/~/err/PG-SEC-0006
 
 **Nature:** SpectraPG rejected a request on :6433 due to a missing or invalid SPECTRA_PG_ADMIN_TOKEN (or unset token on a non-loopback bind).
 
@@ -512,7 +512,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm admin_auth_failures stops incrementing in GET /api/v1/security/detections.
 
-**Related:** [`PG-CFG-0001`](https://fullspectra.io/x/err/PG-CFG-0001), [`PG-SEC-0007`](https://fullspectra.io/x/err/PG-SEC-0007)
+**Related:** [`PG-CFG-0001`](https://fullspectra.io/~/err/PG-CFG-0001), [`PG-SEC-0007`](https://fullspectra.io/~/err/PG-SEC-0007)
 
 ---
 
@@ -521,7 +521,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-SEC-0007` — Quarantined SpectraPG Embedded UI Hit
 
 - **Domain:** `sec` | **Kind:** `alert` | **Severity:** `info` | **Retryable:** `false` | **HTTP Status:** `HTTP 404` | **Stage:** Control-Plane Security Detection (V10)
-- **Permalink:** https://fullspectra.io/x/err/PG-SEC-0007
+- **Permalink:** https://fullspectra.io/~/err/PG-SEC-0007
 
 **Nature:** A request hit /, /ui, /admin, or /dashboard on :6433 while admin.enable_ui = false and received HTTP 404.
 
@@ -533,7 +533,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm admin_quarantine_hits remains low.
 
-**Related:** [`PG-SEC-0006`](https://fullspectra.io/x/err/PG-SEC-0006)
+**Related:** [`PG-SEC-0006`](https://fullspectra.io/~/err/PG-SEC-0006)
 
 ---
 
@@ -542,7 +542,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-ALT-0001` — N+1 Query Burst Detected
 
 - **Domain:** `alt` | **Kind:** `alert` | **Severity:** `warning` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Observability Alert (N+1 Burst)
-- **Permalink:** https://fullspectra.io/x/err/PG-ALT-0001
+- **Permalink:** https://fullspectra.io/~/err/PG-ALT-0001
 
 **Nature:** SpectraPG detected repeated identical SELECT statements from the same client within a single transaction or short burst window.
 
@@ -555,7 +555,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Re-run the operation and confirm no new PG-ALT-0001 alert appears in /api/v1/alerts/n-plus-one.
 
-**Related:** [`PG-ALT-0004`](https://fullspectra.io/x/err/PG-ALT-0004)
+**Related:** [`PG-ALT-0004`](https://fullspectra.io/~/err/PG-ALT-0004)
 
 ---
 
@@ -564,7 +564,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-ALT-0002` — Idle-in-Transaction Bottleneck Detected
 
 - **Domain:** `alt` | **Kind:** `alert` | **Severity:** `warning` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Observability Alert (Idle in Tx)
-- **Permalink:** https://fullspectra.io/x/err/PG-ALT-0002
+- **Permalink:** https://fullspectra.io/~/err/PG-ALT-0002
 
 **Nature:** A client held an open PostgreSQL transaction idle past idle_in_tx_warn_ms, pinning a physical backend connection and blocking transaction pooling.
 
@@ -577,7 +577,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm idle_duration_ms drops below threshold and no new PG-ALT-0002 alerts fire.
 
-**Related:** [`PG-ALT-0005`](https://fullspectra.io/x/err/PG-ALT-0005), [`PG-RUN-0001`](https://fullspectra.io/x/err/PG-RUN-0001)
+**Related:** [`PG-ALT-0005`](https://fullspectra.io/~/err/PG-ALT-0005), [`PG-RUN-0001`](https://fullspectra.io/~/err/PG-RUN-0001)
 
 ---
 
@@ -586,7 +586,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-ALT-0003` — Column Wire Payload Bloat Detected
 
 - **Domain:** `alt` | **Kind:** `alert` | **Severity:** `warning` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Observability Alert (Payload Bloat)
-- **Permalink:** https://fullspectra.io/x/err/PG-ALT-0003
+- **Permalink:** https://fullspectra.io/~/err/PG-ALT-0003
 
 **Nature:** A single PostgreSQL DataRow column exceeded bloat_column_warn_bytes (default 64 KB) over the wire.
 
@@ -598,7 +598,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Re-run the query and confirm column_bytes stays under bloat_column_warn_bytes.
 
-**Related:** [`PG-ALT-0004`](https://fullspectra.io/x/err/PG-ALT-0004)
+**Related:** [`PG-ALT-0004`](https://fullspectra.io/~/err/PG-ALT-0004)
 
 ---
 
@@ -607,7 +607,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-ALT-0004` — Slow SELECT Query — Shadow EXPLAIN Candidate
 
 - **Domain:** `alt` | **Kind:** `alert` | **Severity:** `warning` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Observability Alert (Slow Query)
-- **Permalink:** https://fullspectra.io/x/err/PG-ALT-0004
+- **Permalink:** https://fullspectra.io/~/err/PG-ALT-0004
 
 **Nature:** A SELECT statement exceeded slow_query_ms (default 100 ms) and was captured as a Shadow EXPLAIN (ANALYZE, BUFFERS) candidate.
 
@@ -621,7 +621,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm query latency drops below slow_query_ms in SpectraPG -> Queries.
 
-**Related:** [`PG-ALT-0001`](https://fullspectra.io/x/err/PG-ALT-0001), [`PG-ALT-0003`](https://fullspectra.io/x/err/PG-ALT-0003), [`PG-RUN-0005`](https://fullspectra.io/x/err/PG-RUN-0005)
+**Related:** [`PG-ALT-0001`](https://fullspectra.io/~/err/PG-ALT-0001), [`PG-ALT-0003`](https://fullspectra.io/~/err/PG-ALT-0003), [`PG-RUN-0005`](https://fullspectra.io/~/err/PG-RUN-0005)
 
 ---
 
@@ -630,7 +630,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-ALT-0005` — Connection Pool Saturation — Clients Waiting
 
 - **Domain:** `alt` | **Kind:** `alert` | **Severity:** `critical` | **Retryable:** `true` | **HTTP Status:** `N/A` | **Stage:** Observability Alert (Pool Saturation)
-- **Permalink:** https://fullspectra.io/x/err/PG-ALT-0005
+- **Permalink:** https://fullspectra.io/~/err/PG-ALT-0005
 
 **Nature:** All physical backend connections in a database slice are active and incoming clients are queued waiting for a backend checkout.
 
@@ -644,7 +644,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm waiting_clients returns to 0 in GET /api/v1/pools.
 
-**Related:** [`PG-RUN-0001`](https://fullspectra.io/x/err/PG-RUN-0001), [`PG-ALT-0002`](https://fullspectra.io/x/err/PG-ALT-0002), [`PG-ALT-0004`](https://fullspectra.io/x/err/PG-ALT-0004)
+**Related:** [`PG-RUN-0001`](https://fullspectra.io/~/err/PG-RUN-0001), [`PG-ALT-0002`](https://fullspectra.io/~/err/PG-ALT-0002), [`PG-ALT-0004`](https://fullspectra.io/~/err/PG-ALT-0004)
 
 ---
 
@@ -653,7 +653,7 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 ### `PG-ALT-0006` — Catalog LISTEN/NOTIFY Watcher Disconnected
 
 - **Domain:** `alt` | **Kind:** `alert` | **Severity:** `warning` | **Retryable:** `true` | **HTTP Status:** `N/A` | **Stage:** Observability Alert (Catalog Watcher)
-- **Permalink:** https://fullspectra.io/x/err/PG-ALT-0006
+- **Permalink:** https://fullspectra.io/~/err/PG-ALT-0006
 
 **Nature:** SpectraPG's background pg_catalog LISTEN/NOTIFY schema reload connection failed or dropped and is backing off to reconnect.
 
@@ -665,5 +665,5 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 **Verification:** Confirm SpectraPG logs report live pg_catalog schema snapshot loaded.
 
-**Related:** [`PG-CFG-0002`](https://fullspectra.io/x/err/PG-CFG-0002), [`PG-REQ-0001`](https://fullspectra.io/x/err/PG-REQ-0001)
+**Related:** [`PG-CFG-0002`](https://fullspectra.io/~/err/PG-CFG-0002), [`PG-REQ-0001`](https://fullspectra.io/~/err/PG-REQ-0001)
 
