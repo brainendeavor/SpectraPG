@@ -630,3 +630,138 @@ remediation = [
 verification = "Confirm admin_quarantine_hits remains low."
 related = ["PG-SEC-0006"]
 order = 570
+
+[[entries]]
+code = "PG-HA-0001"
+domain = "ha"
+kind = "error"
+severity = "critical"
+retryable = false
+stage = "Startup (HA Validation)"
+title = "Invalid HA Upstream Configuration"
+nature = "SpectraPG failed startup validation for a database's [ha] section due to an invalid mode, insufficient upstreams, or mismatched HTTP probe endpoints."
+default_hint = "For mode = 'patroni' or 'http_probe', provide >= 2 upstreams and an equal number of endpoints; for mode = 'sql_probe', provide >= 1 valid PostgreSQL upstream URL."
+causes = [
+  "patroni_endpoints / http_endpoints length does not match upstreams length.",
+  "Fewer than 2 upstreams were configured for patroni or http_probe mode.",
+  "An upstream URL or HTTP probe endpoint failed URL parsing."
+]
+remediation = [
+  "Ensure upstreams and patroni_endpoints/http_endpoints match 1:1 in order and count (>= 2 for patroni/http_probe, >= 1 for sql_probe).",
+  "Verify every upstream begins with postgresql:// or postgres:// and every HTTP endpoint begins with http://."
+]
+verification = "Restart SpectraPG and confirm GET /api/v1/ha?db=<name> returns HTTP 200."
+related = ["PG-CFG-0002", "PG-CFG-0005"]
+order = 580
+
+[[entries]]
+code = "PG-HA-0002"
+domain = "ha"
+kind = "alert"
+severity = "info"
+retryable = true
+stage = "Runtime (HA Switchover)"
+title = "Primary Switchover Initiated"
+nature = "SpectraPG detected a primary topology change or reactive demotion signal (SQLSTATE 25006, 57P01, or upstream TCP failure) and engaged the zero-drop switchover hold gate."
+default_hint = "New client transactions are being held up to failover_hold_timeout_ms while SpectraPG evicts stale primary connections and discovers the promoted primary."
+causes = [
+  "Planned Patroni switchover or rolling maintenance.",
+  "Automatic failover triggered by primary crash or demotion (SQLSTATE 25006 / 57P01).",
+  "Upstream network partition or TCP reset."
+]
+remediation = [
+  "Monitor GET /api/v1/ha?db=<name> and spectrapg_ha_state until the cluster returns to healthy.",
+  "If switchovers recur unexpectedly, inspect Patroni/etcd or PostgreSQL replication logs."
+]
+verification = "Confirm PG-HA-0006 is logged and spectrapg_ha_state returns to 0 (healthy)."
+related = ["PG-HA-0003", "PG-HA-0006"]
+order = 590
+
+[[entries]]
+code = "PG-HA-0003"
+domain = "ha"
+kind = "error"
+severity = "error"
+retryable = true
+http_status = 503
+stage = "Runtime (HA Failover Timeout)"
+title = "HA Failover Hold Timeout Exceeded"
+nature = "SpectraPG held incoming transactions for failover_hold_timeout_ms without discovering a healthy, writable PostgreSQL primary and returned SQLSTATE 57P03 (cannot_connect_now)."
+default_hint = "Check PostgreSQL primary/standby health and Patroni/etcd quorum; increase failover_hold_timeout_ms if planned switchovers exceed the current budget."
+causes = [
+  "Consensus store (etcd/Consul) lost quorum so no standby was promoted.",
+  "All configured PostgreSQL upstreams are unreachable or still in recovery.",
+  "failover_hold_timeout_ms is shorter than the cluster's promotion duration."
+]
+remediation = [
+  "Inspect cluster state via GET /api/v1/ha?db=<name> or SHOW HA on the wire admin console.",
+  "Restore primary/quorum health or trigger POST /api/v1/ha/reprobe?db=<name> once a leader is elected."
+]
+verification = "Confirm spectrapg_ha_state returns to 0 (healthy) and new queries succeed."
+related = ["PG-HA-0002", "PG-HA-0004"]
+order = 600
+
+[[entries]]
+code = "PG-HA-0004"
+domain = "ha"
+kind = "warning"
+severity = "warning"
+retryable = true
+stage = "Runtime (HA Split-Brain Guard)"
+title = "HA Split-Brain Guard Refused Read-Only Candidate"
+nature = "A candidate upstream reported Primary via HTTP probe, but SpectraPG's direct PostgreSQL handshake verified pg_is_in_recovery() = true or transaction_read_only = on and refused to route writes to it."
+default_hint = "Wait for PostgreSQL promotion to finish or investigate split-brain / misconfigured patroni_endpoints ordering."
+causes = [
+  "Transient race during standby promotion before PostgreSQL finishes recovery.",
+  "patroni_endpoints and upstreams are mapped out of order in spectra-pg.toml.",
+  "Upstream PostgreSQL has default_transaction_read_only = on."
+]
+remediation = [
+  "Verify patroni_endpoints[i] corresponds to the exact same host as upstreams[i].",
+  "Confirm SELECT pg_is_in_recovery(), current_setting('transaction_read_only') on the promoted node."
+]
+verification = "Confirm GET /api/v1/ha?db=<name> reports the true writable primary as healthy."
+related = ["PG-HA-0001", "PG-HA-0003"]
+order = 610
+
+[[entries]]
+code = "PG-HA-0005"
+domain = "ha"
+kind = "warning"
+severity = "warning"
+retryable = true
+stage = "Runtime (HA Replica Fallback)"
+title = "No Eligible Read Replica Available; Fell Back to Primary"
+nature = "All configured read standbys were unreachable or exceeded max_replica_lag_bytes, so SpectraPG automatically routed read traffic to the active Primary."
+default_hint = "Check standby replication lag and health; read routing will resume automatically once a replica recovers within max_replica_lag_bytes."
+causes = [
+  "Standby WAL replay lag exceeded max_replica_lag_bytes.",
+  "All standby nodes are offline or undergoing maintenance."
+]
+remediation = [
+  "Inspect per-node lag_bytes in GET /api/v1/ha?db=<name> or spectrapg_ha_replica_lag_bytes.",
+  "Check PostgreSQL streaming replication status on the primary (pg_stat_replication)."
+]
+verification = "Confirm at least one replica shows role = replica with lag_bytes <= max_replica_lag_bytes."
+related = ["PG-HA-0002"]
+order = 620
+
+[[entries]]
+code = "PG-HA-0006"
+domain = "ha"
+kind = "alert"
+severity = "info"
+retryable = false
+stage = "Runtime (HA Switchover)"
+title = "Primary Switchover Completed Cleanly"
+nature = "SpectraPG verified the newly promoted writable Primary, swapped the active upstream generation, pre-warmed idle connections, and resumed held transactions."
+default_hint = "No operator action required; review duration_ms and held_transactions_resumed to tune failover_hold_timeout_ms if needed."
+causes = [
+  "A planned switchover or automatic failover completed successfully."
+]
+remediation = [
+  "No action required."
+]
+verification = "Confirm GET /api/v1/ha?db=<name> reports state = healthy on the new primary."
+related = ["PG-HA-0002"]
+order = 630

@@ -30,9 +30,15 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 | [`PG-SEC-0005`](#pg-sec-0005) | `sec` | `alert` | `error` | PostgREST Security Detection (V5) | PostgREST Gateway-Trusted Direct Bypass Suspected |
 | [`PG-SEC-0006`](#pg-sec-0006) | `sec` | `alert` | `error` | Control-Plane Security Detection (V10) | Unauthorized SpectraPG Admin API Request |
 | [`PG-SEC-0007`](#pg-sec-0007) | `sec` | `alert` | `info` | Control-Plane Security Detection (V10) | Quarantined SpectraPG Embedded UI Hit |
+| [`PG-HA-0001`](#pg-ha-0001) | `ha` | `error` | `critical` | Startup (HA Validation) | Invalid HA Upstream Configuration |
+| [`PG-HA-0002`](#pg-ha-0002) | `ha` | `alert` | `info` | Runtime (HA Switchover) | Primary Switchover Initiated |
+| [`PG-HA-0003`](#pg-ha-0003) | `ha` | `error` | `error` | Runtime (HA Failover Timeout) | HA Failover Hold Timeout Exceeded |
 | [`PG-ALT-0001`](#pg-alt-0001) | `alt` | `alert` | `warning` | Observability Alert (N+1 Burst) | N+1 Query Burst Detected |
+| [`PG-HA-0004`](#pg-ha-0004) | `ha` | `warning` | `warning` | Runtime (HA Split-Brain Guard) | HA Split-Brain Guard Refused Read-Only Candidate |
 | [`PG-ALT-0002`](#pg-alt-0002) | `alt` | `alert` | `warning` | Observability Alert (Idle in Tx) | Idle-in-Transaction Bottleneck Detected |
+| [`PG-HA-0005`](#pg-ha-0005) | `ha` | `warning` | `warning` | Runtime (HA Replica Fallback) | No Eligible Read Replica Available; Fell Back to Primary |
 | [`PG-ALT-0003`](#pg-alt-0003) | `alt` | `alert` | `warning` | Observability Alert (Payload Bloat) | Column Wire Payload Bloat Detected |
+| [`PG-HA-0006`](#pg-ha-0006) | `ha` | `alert` | `info` | Runtime (HA Switchover) | Primary Switchover Completed Cleanly |
 | [`PG-ALT-0004`](#pg-alt-0004) | `alt` | `alert` | `warning` | Observability Alert (Slow Query) | Slow SELECT Query — Shadow EXPLAIN Candidate |
 | [`PG-ALT-0005`](#pg-alt-0005) | `alt` | `alert` | `critical` | Observability Alert (Pool Saturation) | Connection Pool Saturation — Clients Waiting |
 | [`PG-ALT-0006`](#pg-alt-0006) | `alt` | `alert` | `warning` | Observability Alert (Catalog Watcher) | Catalog LISTEN/NOTIFY Watcher Disconnected |
@@ -537,6 +543,78 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 ---
 
+<a id="pg-ha-0001"></a>
+
+### `PG-HA-0001` — Invalid HA Upstream Configuration
+
+- **Domain:** `ha` | **Kind:** `error` | **Severity:** `critical` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Startup (HA Validation)
+- **Permalink:** https://fullspectra.io/~/err/PG-HA-0001
+
+**Nature:** SpectraPG failed startup validation for a database's [ha] section due to an invalid mode, insufficient upstreams, or mismatched HTTP probe endpoints.
+
+**Common Causes:**
+- patroni_endpoints / http_endpoints length does not match upstreams length.
+- Fewer than 2 upstreams were configured for patroni or http_probe mode.
+- An upstream URL or HTTP probe endpoint failed URL parsing.
+
+**Remediation:**
+- Ensure upstreams and patroni_endpoints/http_endpoints match 1:1 in order and count (>= 2 for patroni/http_probe, >= 1 for sql_probe).
+- Verify every upstream begins with postgresql:// or postgres:// and every HTTP endpoint begins with http://.
+
+**Verification:** Restart SpectraPG and confirm GET /api/v1/ha?db=<name> returns HTTP 200.
+
+**Related:** [`PG-CFG-0002`](https://fullspectra.io/~/err/PG-CFG-0002), [`PG-CFG-0005`](https://fullspectra.io/~/err/PG-CFG-0005)
+
+---
+
+<a id="pg-ha-0002"></a>
+
+### `PG-HA-0002` — Primary Switchover Initiated
+
+- **Domain:** `ha` | **Kind:** `alert` | **Severity:** `info` | **Retryable:** `true` | **HTTP Status:** `N/A` | **Stage:** Runtime (HA Switchover)
+- **Permalink:** https://fullspectra.io/~/err/PG-HA-0002
+
+**Nature:** SpectraPG detected a primary topology change or reactive demotion signal (SQLSTATE 25006, 57P01, or upstream TCP failure) and engaged the zero-drop switchover hold gate.
+
+**Common Causes:**
+- Planned Patroni switchover or rolling maintenance.
+- Automatic failover triggered by primary crash or demotion (SQLSTATE 25006 / 57P01).
+- Upstream network partition or TCP reset.
+
+**Remediation:**
+- Monitor GET /api/v1/ha?db=<name> and spectrapg_ha_state until the cluster returns to healthy.
+- If switchovers recur unexpectedly, inspect Patroni/etcd or PostgreSQL replication logs.
+
+**Verification:** Confirm PG-HA-0006 is logged and spectrapg_ha_state returns to 0 (healthy).
+
+**Related:** [`PG-HA-0003`](https://fullspectra.io/~/err/PG-HA-0003), [`PG-HA-0006`](https://fullspectra.io/~/err/PG-HA-0006)
+
+---
+
+<a id="pg-ha-0003"></a>
+
+### `PG-HA-0003` — HA Failover Hold Timeout Exceeded
+
+- **Domain:** `ha` | **Kind:** `error` | **Severity:** `error` | **Retryable:** `true` | **HTTP Status:** `HTTP 503` | **Stage:** Runtime (HA Failover Timeout)
+- **Permalink:** https://fullspectra.io/~/err/PG-HA-0003
+
+**Nature:** SpectraPG held incoming transactions for failover_hold_timeout_ms without discovering a healthy, writable PostgreSQL primary and returned SQLSTATE 57P03 (cannot_connect_now).
+
+**Common Causes:**
+- Consensus store (etcd/Consul) lost quorum so no standby was promoted.
+- All configured PostgreSQL upstreams are unreachable or still in recovery.
+- failover_hold_timeout_ms is shorter than the cluster's promotion duration.
+
+**Remediation:**
+- Inspect cluster state via GET /api/v1/ha?db=<name> or SHOW HA on the wire admin console.
+- Restore primary/quorum health or trigger POST /api/v1/ha/reprobe?db=<name> once a leader is elected.
+
+**Verification:** Confirm spectrapg_ha_state returns to 0 (healthy) and new queries succeed.
+
+**Related:** [`PG-HA-0002`](https://fullspectra.io/~/err/PG-HA-0002), [`PG-HA-0004`](https://fullspectra.io/~/err/PG-HA-0004)
+
+---
+
 <a id="pg-alt-0001"></a>
 
 ### `PG-ALT-0001` — N+1 Query Burst Detected
@@ -556,6 +634,30 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 **Verification:** Re-run the operation and confirm no new PG-ALT-0001 alert appears in /api/v1/alerts/n-plus-one.
 
 **Related:** [`PG-ALT-0004`](https://fullspectra.io/~/err/PG-ALT-0004)
+
+---
+
+<a id="pg-ha-0004"></a>
+
+### `PG-HA-0004` — HA Split-Brain Guard Refused Read-Only Candidate
+
+- **Domain:** `ha` | **Kind:** `warning` | **Severity:** `warning` | **Retryable:** `true` | **HTTP Status:** `N/A` | **Stage:** Runtime (HA Split-Brain Guard)
+- **Permalink:** https://fullspectra.io/~/err/PG-HA-0004
+
+**Nature:** A candidate upstream reported Primary via HTTP probe, but SpectraPG's direct PostgreSQL handshake verified pg_is_in_recovery() = true or transaction_read_only = on and refused to route writes to it.
+
+**Common Causes:**
+- Transient race during standby promotion before PostgreSQL finishes recovery.
+- patroni_endpoints and upstreams are mapped out of order in spectra-pg.toml.
+- Upstream PostgreSQL has default_transaction_read_only = on.
+
+**Remediation:**
+- Verify patroni_endpoints[i] corresponds to the exact same host as upstreams[i].
+- Confirm SELECT pg_is_in_recovery(), current_setting('transaction_read_only') on the promoted node.
+
+**Verification:** Confirm GET /api/v1/ha?db=<name> reports the true writable primary as healthy.
+
+**Related:** [`PG-HA-0001`](https://fullspectra.io/~/err/PG-HA-0001), [`PG-HA-0003`](https://fullspectra.io/~/err/PG-HA-0003)
 
 ---
 
@@ -581,6 +683,29 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 
 ---
 
+<a id="pg-ha-0005"></a>
+
+### `PG-HA-0005` — No Eligible Read Replica Available; Fell Back to Primary
+
+- **Domain:** `ha` | **Kind:** `warning` | **Severity:** `warning` | **Retryable:** `true` | **HTTP Status:** `N/A` | **Stage:** Runtime (HA Replica Fallback)
+- **Permalink:** https://fullspectra.io/~/err/PG-HA-0005
+
+**Nature:** All configured read standbys were unreachable or exceeded max_replica_lag_bytes, so SpectraPG automatically routed read traffic to the active Primary.
+
+**Common Causes:**
+- Standby WAL replay lag exceeded max_replica_lag_bytes.
+- All standby nodes are offline or undergoing maintenance.
+
+**Remediation:**
+- Inspect per-node lag_bytes in GET /api/v1/ha?db=<name> or spectrapg_ha_replica_lag_bytes.
+- Check PostgreSQL streaming replication status on the primary (pg_stat_replication).
+
+**Verification:** Confirm at least one replica shows role = replica with lag_bytes <= max_replica_lag_bytes.
+
+**Related:** [`PG-HA-0002`](https://fullspectra.io/~/err/PG-HA-0002)
+
+---
+
 <a id="pg-alt-0003"></a>
 
 ### `PG-ALT-0003` — Column Wire Payload Bloat Detected
@@ -599,6 +724,27 @@ Canonical diagnostic catalog (`spectra.diagnostic-catalog/v1`) for **SpectraPG**
 **Verification:** Re-run the query and confirm column_bytes stays under bloat_column_warn_bytes.
 
 **Related:** [`PG-ALT-0004`](https://fullspectra.io/~/err/PG-ALT-0004)
+
+---
+
+<a id="pg-ha-0006"></a>
+
+### `PG-HA-0006` — Primary Switchover Completed Cleanly
+
+- **Domain:** `ha` | **Kind:** `alert` | **Severity:** `info` | **Retryable:** `false` | **HTTP Status:** `N/A` | **Stage:** Runtime (HA Switchover)
+- **Permalink:** https://fullspectra.io/~/err/PG-HA-0006
+
+**Nature:** SpectraPG verified the newly promoted writable Primary, swapped the active upstream generation, pre-warmed idle connections, and resumed held transactions.
+
+**Common Causes:**
+- A planned switchover or automatic failover completed successfully.
+
+**Remediation:**
+- No action required.
+
+**Verification:** Confirm GET /api/v1/ha?db=<name> reports state = healthy on the new primary.
+
+**Related:** [`PG-HA-0002`](https://fullspectra.io/~/err/PG-HA-0002)
 
 ---
 

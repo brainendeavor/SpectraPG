@@ -63,7 +63,7 @@
   "$defs": {
     "domain": {
       "type": "string",
-      "enum": ["cfg", "auth", "req", "run", "abi", "dep", "alt", "sec", "trc"]
+      "enum": ["cfg", "auth", "req", "run", "abi", "dep", "alt", "sec", "trc", "ha"]
     },
     "kind": {
       "type": "string",
@@ -75,7 +75,7 @@
     },
     "code": {
       "type": "string",
-      "pattern": "^(SC|GQL|FLUX|PG)-(CFG|AUTH|REQ|RUN|ABI|DEP|ALT|SEC|TRC)-[0-9]{4}$"
+      "pattern": "^(SC|GQL|FLUX|PG)-(CFG|AUTH|REQ|RUN|ABI|DEP|ALT|SEC|TRC|HA)-[0-9]{4}$"
     },
     "catalogEntry": {
       "type": "object",

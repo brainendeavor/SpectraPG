@@ -8,7 +8,7 @@ use std::path::Path;
 const CATALOG_REL_PATH: &str = "../../diagnostics/catalog.toml";
 const VALID_SERVICES: &[&str] = &["spectraconsole", "spectragql", "spectraflux", "spectrapg"];
 const VALID_PREFIXES: &[&str] = &["SC", "GQL", "FLUX", "PG"];
-const VALID_DOMAINS: &[&str] = &["cfg", "auth", "req", "run", "abi", "dep", "alt", "sec", "trc"];
+const VALID_DOMAINS: &[&str] = &["cfg", "auth", "req", "run", "abi", "dep", "alt", "sec", "trc", "ha"];
 const VALID_KINDS: &[&str] = &["error", "alert", "warning"];
 const VALID_SEVERITIES: &[&str] = &["info", "warning", "error", "critical"];
 
