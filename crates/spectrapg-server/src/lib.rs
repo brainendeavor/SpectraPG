@@ -1198,11 +1198,17 @@ pub async fn handle_admin_request_with_config(
         (Method::GET, "/api/v1/status") | (Method::GET, "/admin/api/v1/status") => {
             let snap = pool.metrics_snapshot();
             let ha_enabled = pool.ha_coordinator().is_some();
+            let downstream_target = format!("postgres://{}", snap.database);
             let body = serde_json::to_vec(&json!({
+                "schema": "spectra.service-status/v1",
                 "service": "spectrapg",
+                "display_name": "SpectraPG Pooler",
                 "version": env!("CARGO_PKG_VERSION"),
                 "node_kind": "storage_gateway",
                 "observability_role": "trace_correlator",
+                "protocols": ["postgres-wire", "postgrest-http"],
+                "upstream_sources": ["pg-clients"],
+                "downstream_targets": [downstream_target],
                 "api_prefix": "/api/v1",
                 "capabilities": spectrapg_capabilities(&admin_cfg, ha_enabled),
                 "ha_enabled": ha_enabled,
@@ -1918,11 +1924,18 @@ pub async fn handle_admin_request_routed_with_config(
         (Method::GET, "/api/v1/status") | (Method::GET, "/admin/api/v1/status") => {
             let dbs = router.database_names();
             let ha_enabled = router.has_any_ha_enabled();
+            let downstream_targets: Vec<String> =
+                dbs.iter().map(|db| format!("postgres://{db}")).collect();
             let body = serde_json::to_vec(&json!({
+                "schema": "spectra.service-status/v1",
                 "service": "spectrapg",
+                "display_name": "SpectraPG Pooler",
                 "version": env!("CARGO_PKG_VERSION"),
                 "node_kind": "storage_gateway",
                 "observability_role": "trace_correlator",
+                "protocols": ["postgres-wire", "postgrest-http"],
+                "upstream_sources": ["pg-clients"],
+                "downstream_targets": downstream_targets,
                 "api_prefix": "/api/v1",
                 "capabilities": spectrapg_capabilities(&admin_cfg, ha_enabled),
                 "ha_enabled": ha_enabled,
