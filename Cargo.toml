@@ -2,6 +2,7 @@
 members = [
     "crates/spectrapg-diagnostics",
     "crates/spectrapg-protocol",
+    "crates/spectrapg-ha",
     "crates/spectrapg-catalog",
     "crates/spectrapg-pool",
     "crates/spectrapg-observe",
@@ -30,7 +31,7 @@ env_logger = "0.10"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 http = "1.3.1"
 http-body-util = "0.1.2"
-hyper = { version = "1", features = ["http1", "server"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 log = "0.4"
 parking_lot = "0.12"
@@ -57,6 +58,7 @@ uuid = { version = "1.16.0", features = ["v4", "v7", "serde"] }
 
 spectrapg-diagnostics = { path = "crates/spectrapg-diagnostics" }
 spectrapg-protocol = { path = "crates/spectrapg-protocol" }
+spectrapg-ha = { path = "crates/spectrapg-ha" }
 spectrapg-catalog = { path = "crates/spectrapg-catalog" }
 spectrapg-pool = { path = "crates/spectrapg-pool" }
 spectrapg-observe = { path = "crates/spectrapg-observe" }
