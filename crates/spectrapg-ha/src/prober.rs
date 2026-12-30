@@ -31,6 +31,26 @@ pub trait TopologyProber: Send + Sync {
     async fn verify_writable_primary(&self, upstream_url: &str) -> Result<bool>;
 }
 
+/// Permissively deserializes Patroni's `lag` field, which may be an integer (`0`, `1024`),
+/// a numeric string, `null`, or `"unknown"` while a standby is initializing. Never fails the
+/// parent `PatroniBody` parse so `state` and `timeline` are always preserved.
+fn deserialize_optional_lag<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(val) = opt else {
+        return Ok(None);
+    };
+    match val {
+        serde_json::Value::Number(n) => Ok(n.as_u64().or_else(|| {
+            n.as_i64().and_then(|v| if v >= 0 { Some(v as u64) } else { None })
+        })),
+        serde_json::Value::String(s) => Ok(s.trim().parse::<u64>().ok()),
+        _ => Ok(None),
+    }
+}
+
 /// Optional Patroni JSON response subset returned by `/primary` and `/replica`.
 #[derive(Debug, Deserialize)]
 struct PatroniBody {
@@ -38,13 +58,14 @@ struct PatroniBody {
     state: Option<String>,
     #[serde(default)]
     timeline: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_lag")]
     lag: Option<u64>,
 }
 
 /// Generic HTTP `200`/`503` role prober (with `HttpRoleProber::patroni(...)` preset).
 ///
-/// Uses `hyper::client::conn::http1` over `TcpStream` so `SpectraPG` needs zero heavy HTTP client
+/// Uses `hyper::client::conn::http1` over plaintext `TcpStream` (intended for private VPC,
+/// WireGuard, or loopback sidecar networks) so `SpectraPG` needs zero heavy HTTP/TLS client
 /// dependencies like `reqwest`.
 pub struct HttpRoleProber {
     endpoints: Vec<String>,
@@ -221,12 +242,7 @@ impl HttpRoleProber {
 #[async_trait]
 impl TopologyProber for HttpRoleProber {
     async fn probe_all(&self) -> Vec<NodeProbeResult> {
-        let mut handles = Vec::with_capacity(self.endpoints.len());
-        for (idx, ep) in self.endpoints.iter().enumerate() {
-            handles.push(self.probe_one(idx, ep));
-        }
-        let mut results = Vec::with_capacity(handles.len());
-        // Run concurrently via JoinSet-style futures
+        let mut results = Vec::with_capacity(self.endpoints.len());
         let mut set = tokio::task::JoinSet::new();
         for (idx, ep) in self.endpoints.iter().cloned().enumerate() {
             let auth = self.auth_header.clone();
@@ -248,7 +264,6 @@ impl TopologyProber for HttpRoleProber {
                 single.probe_one(idx, &ep).await
             });
         }
-        drop(handles);
         while let Some(res) = set.join_next().await {
             if let Ok(r) = res {
                 results.push(r);
@@ -434,5 +449,38 @@ fn normalize_path(raw: &str, fallback: &str) -> String {
         trimmed.to_string()
     } else {
         format!("/{}", trimmed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patroni_body_permissive_lag_deserialization() {
+        let numeric: PatroniBody =
+            serde_json::from_str(r#"{"state":"running","timeline":3,"lag":4096}"#).unwrap();
+        assert_eq!(numeric.state.as_deref(), Some("running"));
+        assert_eq!(numeric.timeline, Some(3));
+        assert_eq!(numeric.lag, Some(4096));
+
+        let unknown: PatroniBody =
+            serde_json::from_str(r#"{"state":"starting","timeline":3,"lag":"unknown"}"#).unwrap();
+        assert_eq!(unknown.state.as_deref(), Some("starting"));
+        assert_eq!(unknown.timeline, Some(3));
+        assert_eq!(unknown.lag, None);
+
+        let string_num: PatroniBody =
+            serde_json::from_str(r#"{"state":"streaming","timeline":4,"lag":"512"}"#).unwrap();
+        assert_eq!(string_num.lag, Some(512));
+
+        let null_lag: PatroniBody =
+            serde_json::from_str(r#"{"state":"running","timeline":2,"lag":null}"#).unwrap();
+        assert_eq!(null_lag.state.as_deref(), Some("running"));
+        assert_eq!(null_lag.lag, None);
+
+        let omitted: PatroniBody = serde_json::from_str(r#"{"state":"running"}"#).unwrap();
+        assert_eq!(omitted.state.as_deref(), Some("running"));
+        assert_eq!(omitted.lag, None);
     }
 }
