@@ -30,7 +30,7 @@ When paired with `SpectraGQL` and/or `SpectraFlux`, `SpectraPG` progressively en
 1. **Smart PGv3 Transaction Pooler (`:6432`)**
    - Multiplexes thousands of client connections onto a compact pool of physical PostgreSQL connections, releasing backends immediately upon receiving `ReadyForQuery ('Z')` with status `'I'` (`Idle`).
    - Preserves session-level `SET` variables (`TimeZone`, `search_path`, `application_name`, `role`) across transaction checkouts.
-   - Supports standard `PgBouncer` administrative commands (`SHOW POOLS`, `SHOW STATS`, `SHOW CLIENTS`, `SHOW SERVERS`, `SHOW VERSION`, `PAUSE`, `RESUME`, `RELOAD`) when connected to the virtual `spectrapg` or `pgbouncer` database.
+   - Supports standard `PgBouncer` administrative commands (`SHOW POOLS`, `SHOW STATS`, `SHOW CLIENTS`, `SHOW SERVERS`, `SHOW DATABASES`, `SHOW HA`, `SHOW VERSION`, `PAUSE`, `RESUME`, `RELOAD`) when connected to the virtual `spectrapg` or `pgbouncer` database.
 
 2. **Global Prepared Statement Remapper (`SPECTRA_<hash>`)**
    - Intercepts Extended Query Protocol `Parse ('P')`, `Describe ('D')`, `Bind ('B')`, and `Close ('C')` frames.
@@ -49,6 +49,11 @@ When paired with `SpectraGQL` and/or `SpectraFlux`, `SpectraPG` progressively en
    - Introspects `pg_catalog` (tables, views, columns, primary keys, foreign-key relational graph, enums, and stored procedures) into a lock-free `ArcSwap<CatalogSnapshot>`.
    - Compiles PostgREST HTTP requests (`GET`, `POST` with upsert, `PATCH`, `DELETE`, `POST /rpc/:proc`) into single-query PostgreSQL JSON aggregations (`json_agg` / `row_to_json`) executed directly against `spectrapg-pool` with zero localhost TCP hop.
    - Supports nested foreign-key resource embedding (`?select=id,total_cents,users(id,email),line_items(sku,qty)`), JWT / `x-spectra-*` Row-Level Security (`SET LOCAL role`, `SET LOCAL request.jwt.claims`), and auto-generated OpenAPI 3.1 specs (`GET /openapi.json`).
+
+5. **HA Upstream Router & Zero-Drop Switchover (`spectrapg-ha`)**
+   - Replaces HAProxy in front of **Patroni** (Spilo, CrunchyData PGO, Percona), custom HTTP `200`/`503` sidecars (`http_probe`), **CloudNativePG / `repmgr` / `pg_auto_failover` / Stolon** (`sql_probe`), and single-endpoint managed cloud clusters (**AWS Aurora/RDS Multi-AZ, Google Cloud SQL/AlloyDB, Azure Flexible Server**).
+   - Holds queued client transactions across planned switchovers without dropping client TCP sockets, evicts stale primary connections, double-verifies `pg_is_in_recovery() == false` & `transaction_read_only == off` (`PG-HA-0004` split-brain guard), transparently re-prepares `SPECTRA_<hash>` statements on the new primary, and automatically rebinds `CatalogCache` `LISTEN/NOTIFY` watchers.
+   - Exposes `GET /api/v1/ha`, `POST /api/v1/ha/reprobe`, `SHOW HA` over PGv3 wire, and `spectrapg_ha_*` Prometheus metrics per isolated database slice.
 
 ---
 
@@ -70,8 +75,10 @@ Or configure via [`spectra-pg.toml`](spectra-pg.toml) and `SPECTRA_PG__*` enviro
 
 | Crate | Description |
 | :--- | :--- |
+| [`spectrapg-diagnostics`](crates/spectrapg-diagnostics/src/lib.rs) | Canonical `PG-*` diagnostic catalog (`PG-CFG-*`, `PG-HA-*`, `PG-ALT-*`, `PG-SEC-*`), envelopes, and `--explain` CLI. |
 | [`spectrapg-protocol`](crates/spectrapg-protocol/src/lib.rs) | Zero-copy PGv3 wire framing (`WireFrame`), startup packets, Extended Protocol rewriters, and `$1..$N` binary/text decoders. |
-| [`spectrapg-catalog`](crates/spectrapg-catalog/src/lib.rs) | Live `pg_catalog` introspection, OID dictionary, and bidirectional foreign-key relational graph. |
+| [`spectrapg-ha`](crates/spectrapg-ha/src/lib.rs) | Per-database isolated HA coordinator, Patroni/HTTP/SQL role probers, split-brain guard, zero-drop switchover gate, and HA Prometheus metrics. |
+| [`spectrapg-catalog`](crates/spectrapg-catalog/src/lib.rs) | Live `pg_catalog` introspection, OID dictionary, HA-aware `LISTEN/NOTIFY` watcher, and bidirectional foreign-key relational graph. |
 | [`spectrapg-pool`](crates/spectrapg-pool/src/lib.rs) | Smart transaction pooler, `SPECTRA_<hash>` global prepared statement remapper, session state coordinator, and `PgBouncer` admin console. |
 | [`spectrapg-observe`](crates/spectrapg-observe/src/lib.rs) | Off-hot-path diagnostics engine (N+1 detector, idle-in-tx tracker, bloat inspector, error reconstructor) & optional Spectra causal correlator. |
 | [`spectrapg-rest`](crates/spectrapg-rest/src/lib.rs) | PostgREST-compatible HTTP/JSON CRUD, foreign-key embedding, RPC compiler, and OpenAPI 3.1 generator. |
@@ -82,10 +89,12 @@ Or configure via [`spectra-pg.toml`](spectra-pg.toml) and `SPECTRA_PG__*` enviro
 ## Documentation
 
 - [Architecture Overview](docs/architecture.md)
+- [HA Upstream Router & Zero-Drop Switchover](docs/ha-upstream-routing-spec.md)
 - [Multi-Database Upstreams & Strict Isolation Strategy](docs/multi-database-isolation.md)
 - [PGv3 Wire Protocol & Global Statement Pooling](docs/wire-protocol-and-pooling.md)
 - [PostgREST Automated CRUD & RPC Layer](docs/postgrest-crud-api.md)
 - [Spectra Ecosystem Progressive Integration (`SpectraGQL` & `SpectraFlux`)](docs/spectra-ecosystem-integration.md)
+- [Diagnostic & Error Code Reference](docs/error-codes.md)
 
 ---
 

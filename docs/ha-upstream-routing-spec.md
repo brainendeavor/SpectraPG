@@ -1,6 +1,7 @@
 # SpectraPG HA Upstream Router & Zero-Drop Switchover Specification
 
 > **Target Repository:** [`brainendeavor/SpectraPG`](https://github.com/brainendeavor/SpectraPG)  
+> **Status:** **Phase 1 Implemented (`v0.8.0`+)** — Core HA primary routing (`patroni`, `http_probe`, `sql_probe`), zero-drop switchover hold gate, double-verified split-brain guard, `PG-HA-0001..0006` diagnostics, Admin API, Prometheus metrics, `SHOW HA`, catalog watcher rebind, and chaos/Docker verification. Phase 2 (`<db>:ro` & PostgREST read-replica routing) remains optional/planned.  
 > **Scope:** Standalone specification — zero external application dependencies, 100% aligned with `SpectraPG`'s standalone-first philosophy, strict multi-database isolation, `SPECTRA_<hash>` global prepared statement cache, and `SpectraConsole` discovery contract.
 
 ---
@@ -48,9 +49,10 @@ Applications (ORM / SQLx / Kysely / Prisma / psql)
 
 1. **Standalone-First & Backward Compatible:** Existing single-URL configs (`[upstream].url` or `[databases.<name>].url`) behave identically with zero HA overhead when `[databases.<name>.ha]` is omitted.
 2. **Strict Multi-Database Isolation Preserved:** Each configured `[databases.<name>]` slice owns its own independent `HaCoordinator`, active upstream `ArcSwap`, health probes, metrics, and failover state. A failover in database `A` never affects database `B`.
-3. **Never Route Writes to a Read-Only Standby (Double-Verified Safety):** Even if Patroni's HTTP endpoint returns `200`, `SpectraPG` verifies `SELECT pg_is_in_recovery()` returns `false` (and `SHOW transaction_read_only` is `off`) during initial backend handshake before marking a promoted upstream writable.
+3. **Never Route Writes to a Read-Only Standby (Double-Verified Safety):** Even if Patroni's HTTP endpoint returns `200`, `SpectraPG` verifies `SELECT pg_is_in_recovery()` returns `false` (and `current_setting('transaction_read_only')` is `off`) during initial backend handshake before marking a promoted upstream writable. Writes are always routed exclusively to the single verified Primary, leveraging PostgreSQL's native WAL streaming replication (never dual-written).
 4. **Zero-Copy Hot Path Preserved:** Topology probing runs on an asynchronous background task completely off the PGv3 wire hot path. Hot-path checkout performs a single lock-free `ArcSwap::load()` to read the active primary endpoint.
 5. **100% `SPECTRA_<hash>` Cache Transparency:** Because `BackendConn` already tracks per-connection `prepared_statements: HashSet<String>` (`crates/spectrapg-pool/src/lib.rs`), destroying old-primary `BackendConn` instances and opening new ones against the new primary naturally causes `TransactionPool` to re-send `Parse` (`SPECTRA_<hash>`) transparently on first use while preserving `TransactionPool::global_statements` metadata (`param_desc_raw`, `row_desc_raw`).
+6. **Private-Network Probe Transport:** `HttpRoleProber` (`http://`) and `SqlRoleProber` (`NoTls`) are designed for private VPC, WireGuard, Kubernetes pod, or loopback sidecar networks with optional `patroni_auth_header` / `http_auth_header` authentication, keeping the binary lean with zero heavy HTTP/TLS client crates.
 
 ---
 
@@ -111,7 +113,51 @@ max_replica_lag_bytes = 1048576 # 1 MiB
 **Validation Rules (Startup Fail-Fast):**
 - If `ha.mode == "patroni"` or `"http_probe"`, `patroni_endpoints`/`http_endpoints.len()` must equal `upstreams.len()` and be `>= 2`; otherwise fail startup with `PG-HA-0001`.
 - If `ha.mode == "sql_probe"`, `upstreams.len() >= 1`: `>= 2` enables multi-node discovery (CloudNativePG, `repmgr`, `pg_auto_failover`, Stolon, streaming replication), while `== 1` enables single-endpoint DNS-rebind failover (AWS Aurora/RDS Multi-AZ, Google Cloud SQL/AlloyDB, Azure Flexible Server, K8s `-rw` Services) using native PostgreSQL `SELECT pg_is_in_recovery()` probes.
+- When `ha.mode != "disabled"`, `[databases.<name>].url` may be omitted (the initial template is derived from `ha.upstreams[0]`).
 - Never allow wildcard database names; all existing `SpectraPgConfig::validate_databases` rules apply.
+
+**12-Factor Environment Variables:**
+All HA settings can be supplied via `SPECTRA_PG__UPSTREAM__HA__<FIELD>` (single-DB mode) or `SPECTRA_PG__DATABASES__<NAME>__HA__<FIELD>` (multi-DB mode):
+`MODE`, `UPSTREAMS` (CSV), `PATRONI_ENDPOINTS` / `HTTP_ENDPOINTS` (CSV), `PATRONI_AUTH_HEADER` / `HTTP_AUTH_HEADER`, `HTTP_PRIMARY_PATH`, `HTTP_REPLICA_PATH`, `HTTP_REPLICA_LAG_QUERY_PARAM`, `PROBE_INTERVAL_MS`, `PROBE_TIMEOUT_MS`, `FAILOVER_HOLD_TIMEOUT_MS`, `UNHEALTHY_THRESHOLD`, `READ_REPLICA_ROUTING`, and `MAX_REPLICA_LAG_BYTES`.
+
+### Platform Configuration Recipes
+
+#### CloudNativePG / `repmgr` / `pg_auto_failover` / Streaming Replication (`sql_probe`, multi-node)
+```toml
+[databases.app_primary.ha]
+mode = "sql_probe"
+upstreams = [
+  "postgresql://app:secret@pg-cluster-1.internal:5432/app_primary",
+  "postgresql://app:secret@pg-cluster-2.internal:5432/app_primary",
+]
+probe_interval_ms = 500
+failover_hold_timeout_ms = 10000
+```
+
+#### Managed Cloud PostgreSQL — Aurora / RDS Multi-AZ / Cloud SQL / AlloyDB (`sql_probe`, single-endpoint DNS-rebind)
+```toml
+[databases.app_primary.ha]
+mode = "sql_probe"
+upstreams = ["postgresql://app:secret@writer.cluster.internal:5432/app_primary"]
+probe_interval_ms = 1000
+failover_hold_timeout_ms = 15000
+```
+
+#### Custom HTTP `200`/`503` Sidecar (`http_probe`)
+```toml
+[databases.app_primary.ha]
+mode = "http_probe"
+upstreams = [
+  "postgresql://app:secret@db-1.internal:5432/app_primary",
+  "postgresql://app:secret@db-2.internal:5432/app_primary",
+]
+http_endpoints = [
+  "http://db-1.internal:8080",
+  "http://db-2.internal:8080",
+]
+http_primary_path = "/health/primary"
+http_replica_path = "/health/replica"
+```
 
 ---
 
@@ -124,7 +170,7 @@ max_replica_lag_bytes = 1048576 # 1 MiB
 | `HaConfig` & `HaMode` | Config validation, redacted `Debug` impl (never prints passwords or `patroni_auth_header`). |
 | `NodeRole` & `NodeHealth` | Per-upstream snapshot: `Primary`, `Replica { lag_bytes: Option<u64> }`, `Unreachable { reason }`, `last_checked_at`, `rtt_ms`, `patroni_state`, `timeline`. |
 | `HaState` | Cluster state machine: `Healthy { primary_idx }`, `Switching { started_at, previous_primary_idx }`, `DegradedNoPrimary { since }`. |
-| `TopologyProber` (Trait) | Two built-in implementations:<br>1. `HttpRoleProber` (with `patroni` preset): concurrent HTTP `GET <primary_path>` (200 = Primary) & `GET <replica_path>[?<lag_param>=<bytes>]` (200 = eligible Replica) using existing `hyper` client (zero heavy new deps!).<br>2. `SqlRoleProber`: lightweight PGv3 SQL probe running `SELECT pg_is_in_recovery(), current_setting('transaction_read_only'), COALESCE(pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), 0)`. |
+| `TopologyProber` (Trait) | Two built-in implementations:<br>1. `HttpRoleProber` (with `patroni` preset): concurrent HTTP `GET <primary_path>` (200 = Primary) & `GET <replica_path>[?<lag_param>=<bytes>]` (200 = eligible Replica) using existing `hyper` client (zero heavy new deps!), with permissive `lag` JSON deserialization (`integer` / numeric string / `"unknown"` / `null`).<br>2. `SqlRoleProber`: lightweight PGv3 SQL probe running `SELECT pg_is_in_recovery(), current_setting('transaction_read_only'), COALESCE(pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), 0)`. |
 | `HaCoordinator` | Background `tokio` task managing `ArcSwap<TopologySnapshot>`, `tokio::sync::Notify` for instant reactive re-probing, `watch::Sender<HaState>` for pool notification, and Prometheus counters. |
 
 ### 4.2 Integration into `crates/spectrapg-pool`
@@ -173,7 +219,7 @@ Following `schema = "spectra.diagnostic-catalog/v1"`:
 | `PG-HA-0006` | `info` | Runtime | Switchover completed cleanly (`duration_ms`, `held_transactions_resumed`, `new_primary`). |
 
 ### 5.2 Admin HTTP API (`:6433`) & `SpectraConsole` Discovery
-- **`GET /api/v1/status` (unauthenticated discovery):** Add optional `"ha_enabled": true/false` summary field (and `spectra.service-status/v1` `"node_kind": "storage_gateway"`, `"observability_role": "trace_correlator"`) so `SpectraConsole` automatically lights up an **HA Topology** panel for HA-configured `SpectraPG` instances.
+- **`GET /api/v1/status` (unauthenticated discovery):** Emits `"ha_enabled": true/false` and includes `"ha"` in `"capabilities"` when enabled (alongside `spectra.service-status/v1` `"node_kind": "storage_gateway"` and `"observability_role": "trace_correlator"`) so `SpectraConsole` automatically lights up an **HA Topology** panel for HA-configured `SpectraPG` instances.
 - **`GET /api/v1/ha?db=<name>` (authenticated):** Returns current `HaState`, active primary, per-node role/RTT/lag/timeline, `upstream_generation`, `switchover_count`, `last_switchover_ms`, and `held_transactions`.
 - **`POST /api/v1/ha/reprobe?db=<name>` (authenticated):** Forces an immediate topology probe.
 - **Prometheus `/metrics`:**
@@ -190,21 +236,17 @@ Following `schema = "spectra.diagnostic-catalog/v1"`:
 
 ---
 
-## 6. Verification & Chaos Testing Plan
+## 6. Verification & Chaos Test Suite (Implemented)
 
-1. **Unit Tests (`crates/spectrapg-ha`):**
-   - State machine transitions (`Healthy -> Switching -> Healthy`, `Healthy -> Switching -> DegradedNoPrimary -> Healthy`).
-   - Split-brain guard test (`PG-HA-0004`): mock Patroni returns HTTP `200` on `/primary`, mock PG handshake returns `pg_is_in_recovery() = true` → assert `SpectraPG` refuses to route writes.
-   - Multi-database isolation test: trigger failover on DB `A` and verify DB `B` checkout latency is unaffected (`0` held transactions in DB `B`).
-2. **In-Process Switchover Chaos Test (`crates/spectrapg-pool/tests/`):**
-   - Spawn two mock PGv3 servers + mock Patroni HTTP health server.
-   - Run 32 concurrent client tasks executing extended-protocol prepared statements (`SPECTRA_<hash>`) continuously.
-   - Flip mock Patroni primary from Node 1 → Node 2 with a 1.5s promotion gap (Node 1 returns `57P01` or `25006`).
-   - Assert:
-     - All queued transactions during the 1.5s window complete cleanly on Node 2 (**0 client errors** on transactions started after switchover gate engages).
-     - `SPECTRA_<hash>` prepared statements auto-re-prepare on Node 2 with zero `26000 invalid_sql_statement_name` errors.
-     - Old Node 1 connections drop to `0`.
+1. **Unit Tests (`crates/spectrapg-ha` — 5 tests):**
+   - Config validation (`PG-HA-0001`), single-endpoint `sql_probe`, and redacted `Debug` output.
+   - Permissive `PatroniBody.lag` deserialization (`integer`, `"unknown"`, numeric string, `null`, omitted).
+   - State machine transitions (`Healthy -> Switching -> DegradedNoPrimary -> Healthy`) and Prometheus metrics rendering.
+   - Split-brain guard test (`PG-HA-0004`): mock Patroni returns HTTP `200` on `/primary`, mock PG handshake returns `pg_is_in_recovery() = true` → asserts `SpectraPG` refuses to route writes.
+   - Multi-database isolation test: failover on DB `A` leaves DB `B` healthy with `0` held transactions.
+2. **In-Process Switchover Chaos Test (`crates/spectrapg-pool/tests/ha_switchover_chaos.rs`):**
+   - Spawns two in-process mock PGv3 servers (Node 1 & Node 2) with per-connection `SPECTRA_*` tracking (`26000` enforcement) and `pg_is_in_recovery()` verification.
+   - Drives 32 concurrent Extended Query clients through a switchover promotion gap and verifies **0 client errors**, transparent `SPECTRA_<hash>` auto-re-prepare on Node 2, `0` lingering Node 1 connections, `SHOW DATABASES`/`SHOW HA` output, and clean SQLSTATE `57P03` on failover timeout.
 3. **End-to-End Live Docker Switchover Drill (`scripts/e2e_ha_patroni.sh`):**
-   - Docker Compose with 2× PostgreSQL 16 + Patroni + `etcd` behind `SpectraPG`.
-   - Drive real `sqlx` / `pg` read+write workload while running `patronictl switchover --force` AND `docker kill` (crash failover).
-   - Verify 0 errors on planned switchover, sub-10s recovery on `SIGKILL` crash, and `CatalogCache` `LISTEN/NOTIFY` continuity.
+   - Docker Compose with `etcd` + 2× Patroni PostgreSQL 16 (`spilo-16`) behind `SpectraPG`.
+   - Verifies `/api/v1/status`, `/api/v1/ha`, `/metrics`, `SHOW HA`, zero-error planned `patronictl switchover --force` under continuous writes, and `CatalogCache` `LISTEN/NOTIFY` continuity on the promoted primary.

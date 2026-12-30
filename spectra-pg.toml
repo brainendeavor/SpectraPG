@@ -47,6 +47,24 @@ idle_timeout_secs = 300
 # jwt_secret = ""
 # enable_rest = true
 #
+# Optional: Per-database HA Upstream Router & Zero-Drop Switchover
+# (modes: "disabled" | "patroni" | "http_probe" | "sql_probe"; when enabled, `url` above may be omitted)
+# [databases.app_primary.ha]
+# mode = "patroni"
+# upstreams = [
+#   "postgresql://user:pass@db-1.internal:5432/app_primary",
+#   "postgresql://user:pass@db-2.internal:5432/app_primary",
+# ]
+# patroni_endpoints = [
+#   "http://db-1.internal:8008",
+#   "http://db-2.internal:8008",
+# ]
+# patroni_auth_header = ""
+# probe_interval_ms = 500
+# probe_timeout_ms = 1000
+# failover_hold_timeout_ms = 10000
+# unhealthy_threshold = 2
+#
 # [databases.app_analytics]
 # url = "postgresql://user:pass@127.0.0.1:5432/app_analytics"
 # pool_size = 10
