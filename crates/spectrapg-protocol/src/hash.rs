@@ -336,6 +336,7 @@ pub fn classify_sql_command(sql: &str) -> Option<SessionCommand> {
             | "SHOW VERSION"
             | "SHOW DATABASES"
             | "SHOW CONFIG"
+            | "SHOW HA"
             | "PAUSE"
             | "RESUME"
             | "RELOAD"

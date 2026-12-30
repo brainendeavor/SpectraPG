@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, anyhow};
+use arc_swap::ArcSwap;
 use bytes::{BufMut, Bytes, BytesMut};
 use chrono::Utc;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use spectrapg_ha::{FailoverReason, HaCoordinator, HaState, HaWaitError};
 use spectrapg_observe::{ObservabilityEngine, WireTapEvent};
 use spectrapg_protocol::{
     BackendMessage, FieldDescription, FrontendMessage, PgWireError, ScramSha256Client,
@@ -19,7 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Semaphore};
@@ -30,6 +32,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncWireStream for T {}
 
 pub type BackendStreamFuture = Pin<Box<dyn std::future::Future<Output = Result<Box<dyn AsyncWireStream>>> + Send>>;
 pub type BackendConnector = Arc<dyn Fn() -> BackendStreamFuture + Send + Sync>;
+pub type RoutedBackendConnector = Arc<dyn Fn(String) -> BackendStreamFuture + Send + Sync>;
 
 /// Pooling granularity mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +159,7 @@ pub struct CachedStatementDef {
 /// Physical PostgreSQL backend connection managed by `TransactionPool`.
 pub struct BackendConn {
     pub id: u64,
+    pub upstream_generation: u64,
     pub stream: Box<dyn AsyncWireStream>,
     pub read_buf: BytesMut,
     pub process_id: i32,
@@ -169,17 +173,35 @@ pub struct BackendConn {
 
 impl BackendConn {
     pub async fn connect(id: u64, cfg: &PoolConfig) -> Result<Self> {
+        Self::connect_for_generation(id, cfg, 0).await
+    }
+
+    pub async fn connect_for_generation(
+        id: u64,
+        cfg: &PoolConfig,
+        upstream_generation: u64,
+    ) -> Result<Self> {
         let stream = TcpStream::connect(&cfg.upstream_addr)
             .await
             .with_context(|| format!("Failed to connect to upstream PG at {}", cfg.upstream_addr))?;
         let _ = stream.set_nodelay(true);
-        Self::connect_with_stream(id, Box::new(stream), cfg).await
+        Self::connect_with_stream_for_generation(id, Box::new(stream), cfg, upstream_generation)
+            .await
     }
 
     pub async fn connect_with_stream(
         id: u64,
+        stream: Box<dyn AsyncWireStream>,
+        cfg: &PoolConfig,
+    ) -> Result<Self> {
+        Self::connect_with_stream_for_generation(id, stream, cfg, 0).await
+    }
+
+    pub async fn connect_with_stream_for_generation(
+        id: u64,
         mut stream: Box<dyn AsyncWireStream>,
         cfg: &PoolConfig,
+        upstream_generation: u64,
     ) -> Result<Self> {
         let startup = StartupPacket::encode_startup(&[
             ("user", &cfg.upstream_user),
@@ -250,6 +272,7 @@ impl BackendConn {
                         tx_state = state;
                         return Ok(Self {
                             id,
+                            upstream_generation,
                             stream,
                             read_buf,
                             process_id,
@@ -339,6 +362,43 @@ impl BackendConn {
         Ok(())
     }
 
+    /// Verifies that this backend connection is attached to a writable PostgreSQL Primary
+    /// (`pg_is_in_recovery() == false` and `transaction_read_only != "on"`).
+    pub async fn verify_writable_primary(&mut self) -> Result<bool> {
+        let q = encode_simple_query_frame(
+            "SELECT pg_is_in_recovery(), current_setting('transaction_read_only')",
+        );
+        self.stream.write_all(&q).await?;
+        let (frames, state) = self.read_until_ready().await?;
+        self.tx_state = state;
+        for f in &frames {
+            match BackendMessage::parse(f)? {
+                BackendMessage::DataRow { columns } if columns.len() >= 2 => {
+                    let in_rec = columns[0]
+                        .as_deref()
+                        .map(|b| String::from_utf8_lossy(b).trim().to_ascii_lowercase())
+                        .unwrap_or_else(|| "t".to_string());
+                    let tx_ro = columns[1]
+                        .as_deref()
+                        .map(|b| String::from_utf8_lossy(b).trim().to_ascii_lowercase())
+                        .unwrap_or_else(|| "on".to_string());
+                    let is_primary = matches!(in_rec.as_str(), "f" | "false" | "0");
+                    let is_writable = tx_ro != "on" && tx_ro != "true";
+                    return Ok(is_primary && is_writable);
+                }
+                BackendMessage::ErrorResponse(err) => {
+                    return Err(anyhow!(
+                        "Primary writability check failed [{}]: {}",
+                        err.code,
+                        err.message
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
     /// Registers a global statement name (`SPECTRA_<hash>`) on this backend connection.
     /// If the backend exceeds `max_cap`, evicts the oldest prepared statement and returns
     /// a `Close('S', evicted)` wire frame to pipeline ahead of the new `Parse`.
@@ -398,6 +458,8 @@ pub struct PoolMetricsSnapshot {
 pub struct TransactionPool {
     pub config: PoolConfig,
     pub observe: ObservabilityEngine,
+    active_primary: Arc<ArcSwap<PoolConfig>>,
+    ha: Option<Arc<HaCoordinator>>,
     semaphore: Arc<Semaphore>,
     idle_backends: Arc<Mutex<VecDeque<BackendConn>>>,
     next_backend_id: Arc<AtomicU64>,
@@ -413,6 +475,7 @@ pub struct TransactionPool {
     clients: Arc<RwLock<HashMap<u64, ClientSessionInfo>>>,
     server_params_template: Arc<RwLock<HashMap<String, String>>>,
     custom_connector: Option<BackendConnector>,
+    custom_routed_connector: Option<RoutedBackendConnector>,
 }
 
 /// Column metadata returned by `TransactionPool::execute_admin_sql`.
@@ -500,7 +563,10 @@ impl TransactionPool {
         default_params.insert("integer_datetimes".to_string(), "on".to_string());
         default_params.insert("standard_conforming_strings".to_string(), "on".to_string());
 
+        let active_primary = Arc::new(ArcSwap::from_pointee(config.clone()));
         Self {
+            active_primary,
+            ha: None,
             semaphore: Arc::new(Semaphore::new(config.pool_size.max(1))),
             idle_backends: Arc::new(Mutex::new(VecDeque::new())),
             next_backend_id: Arc::new(AtomicU64::new(1)),
@@ -516,6 +582,7 @@ impl TransactionPool {
             clients: Arc::new(RwLock::new(HashMap::new())),
             server_params_template: Arc::new(RwLock::new(default_params)),
             custom_connector: None,
+            custom_routed_connector: None,
             config,
             observe,
         }
@@ -524,6 +591,132 @@ impl TransactionPool {
     pub fn with_custom_connector(mut self, connector: BackendConnector) -> Self {
         self.custom_connector = Some(connector);
         self
+    }
+
+    /// Injects an upstream-address-routed custom connector (for deterministic multi-node HA chaos testing).
+    pub fn with_custom_routed_connector(mut self, connector: RoutedBackendConnector) -> Self {
+        self.custom_routed_connector = Some(connector);
+        self
+    }
+
+    /// Attaches a per-database isolated `HaCoordinator` to this pool, spawning a background task
+    /// that evicts stale idle backends on switchover and pre-warms `min_idle` connections on the
+    /// newly promoted Primary.
+    pub fn with_ha_coordinator(mut self, ha: Arc<HaCoordinator>, min_idle: usize) -> Self {
+        self.ha = Some(ha.clone());
+        let pool_clone = self.clone();
+        let target_min_idle = min_idle.min(self.config.pool_size);
+        tokio::spawn(async move {
+            let mut rx = ha.subscribe_state();
+            loop {
+                let state = rx.borrow_and_update().clone();
+                match state {
+                    HaState::Switching { generation, .. }
+                    | HaState::DegradedNoPrimary { generation, .. } => {
+                        pool_clone.evict_stale_idle_backends(generation).await;
+                    }
+                    HaState::Healthy { generation, .. } => {
+                        let active = ha.active_primary();
+                        if let Ok(next_cfg) = pool_clone.build_primary_pool_config(&active.url) {
+                            pool_clone.active_primary.store(Arc::new(next_cfg));
+                        }
+                        pool_clone.evict_stale_idle_backends(generation).await;
+                        if target_min_idle > 0 {
+                            pool_clone.prewarm_idle_backends(target_min_idle, generation).await;
+                        }
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        self
+    }
+
+    pub fn ha_coordinator(&self) -> Option<Arc<HaCoordinator>> {
+        self.ha.clone()
+    }
+
+    pub fn active_upstream_addr(&self) -> String {
+        self.active_primary.load().upstream_addr.clone()
+    }
+
+    fn build_primary_pool_config(&self, url: &str) -> Result<PoolConfig> {
+        let mut next = PoolConfig::from_postgres_url(url, self.config.pool_size)?;
+        next.pool_mode = self.config.pool_mode;
+        next.global_statement_cache = self.config.global_statement_cache;
+        next.max_cached_statements_per_backend = self.config.max_cached_statements_per_backend;
+        next.admin_databases = self.config.admin_databases.clone();
+        next.allowed_users = self.config.allowed_users.clone();
+        Ok(next)
+    }
+
+    /// Immediately evicts and drops all idle backend connections from generations older than `min_generation`.
+    pub async fn evict_stale_idle_backends(&self, min_generation: u64) {
+        let mut idle = self.idle_backends.lock().await;
+        idle.retain(|conn| conn.upstream_generation >= min_generation);
+    }
+
+    async fn prewarm_idle_backends(&self, target_min_idle: usize, generation: u64) {
+        let existing_idle = { self.idle_backends.lock().await.len() };
+        if existing_idle >= target_min_idle {
+            return;
+        }
+        let needed = target_min_idle.saturating_sub(existing_idle);
+        let cfg = self.active_primary.load_full();
+        for _ in 0..needed {
+            let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
+                break;
+            };
+            let backend_id = self.next_backend_id.fetch_add(1, Ordering::Relaxed);
+            match self.open_backend_connection(backend_id, &cfg, generation).await {
+                Ok(mut conn) => {
+                    if self.ha.is_some() {
+                        match conn.verify_writable_primary().await {
+                            Ok(true) => {}
+                            _ => {
+                                drop(permit);
+                                break;
+                            }
+                        }
+                    }
+                    let mut idle = self.idle_backends.lock().await;
+                    if self
+                        .ha
+                        .as_ref()
+                        .map(|h| conn.upstream_generation >= h.current_generation())
+                        .unwrap_or(true)
+                    {
+                        idle.push_back(conn);
+                    }
+                    drop(permit);
+                }
+                Err(_) => {
+                    drop(permit);
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn open_backend_connection(
+        &self,
+        backend_id: u64,
+        cfg: &PoolConfig,
+        generation: u64,
+    ) -> Result<BackendConn> {
+        if let Some(ref routed) = self.custom_routed_connector {
+            let stream = (routed)(cfg.upstream_addr.clone()).await?;
+            BackendConn::connect_with_stream_for_generation(backend_id, stream, cfg, generation)
+                .await
+        } else if let Some(ref connector) = self.custom_connector {
+            let stream = (connector)().await?;
+            BackendConn::connect_with_stream_for_generation(backend_id, stream, cfg, generation)
+                .await
+        } else {
+            BackendConn::connect_for_generation(backend_id, cfg, generation).await
+        }
     }
 
     /// Injects a shared client ID counter so virtual PIDs never collide across pools in a `PoolRouter`.
@@ -567,59 +760,158 @@ impl TransactionPool {
     }
 
     /// Checks out a physical PostgreSQL backend connection for the duration of a transaction or batch.
+    ///
+    /// When an `HaCoordinator` is attached, holds incoming transactions across switchovers up to
+    /// `failover_hold_timeout_ms`, evicts stale old-primary connections, and double-verifies
+    /// `pg_is_in_recovery() == false` on freshly opened backend connections.
     pub async fn checkout_backend(&self) -> Result<(BackendConn, tokio::sync::OwnedSemaphorePermit)> {
-        self.waiting_clients.fetch_add(1, Ordering::Relaxed);
-        let permit = self
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .context("Transaction pool semaphore closed")?;
-        self.waiting_clients.fetch_sub(1, Ordering::Relaxed);
-        self.active_backends.fetch_add(1, Ordering::Relaxed);
+        let ha_deadline = self.ha.as_ref().map(|h| {
+            Instant::now() + Duration::from_millis(h.config().failover_hold_timeout_ms)
+        });
 
-        let maybe_conn = {
-            let mut idle = self.idle_backends.lock().await;
-            idle.pop_front()
-        };
-
-        if let Some(conn) = maybe_conn {
-            return Ok((conn, permit));
-        }
-
-        let backend_id = self.next_backend_id.fetch_add(1, Ordering::Relaxed);
-        let conn_res = if let Some(ref connector) = self.custom_connector {
-            match (connector)().await {
-                Ok(stream) => BackendConn::connect_with_stream(backend_id, stream, &self.config).await,
-                Err(e) => Err(e),
-            }
-        } else {
-            BackendConn::connect(backend_id, &self.config).await
-        };
-        match conn_res {
-            Ok(conn) => {
-                if !conn.server_params.is_empty() {
-                    let mut tpl = self.server_params_template.write();
-                    for (k, v) in &conn.server_params {
-                        tpl.insert(k.clone(), v.clone());
+        loop {
+            let target_gen = if let Some(ref ha) = self.ha {
+                let (active, generation) = ha.wait_for_healthy_primary().await?;
+                let cur_cfg = self.active_primary.load();
+                if cur_cfg.upstream_addr != active.host_port {
+                    if let Ok(next_cfg) = self.build_primary_pool_config(&active.url) {
+                        self.active_primary.store(Arc::new(next_cfg));
                     }
                 }
-                Ok((conn, permit))
+                generation
+            } else {
+                0
+            };
+
+            self.waiting_clients.fetch_add(1, Ordering::Relaxed);
+            let permit = self
+                .semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .context("Transaction pool semaphore closed")?;
+            self.waiting_clients.fetch_sub(1, Ordering::Relaxed);
+            self.active_backends.fetch_add(1, Ordering::Relaxed);
+
+            let maybe_conn = {
+                let mut idle = self.idle_backends.lock().await;
+                let mut found = None;
+                while let Some(conn) = idle.pop_front() {
+                    if conn.upstream_generation >= target_gen {
+                        found = Some(conn);
+                        break;
+                    }
+                    // Stale connection from a prior primary generation: drop immediately.
+                }
+                found
+            };
+
+            if let Some(conn) = maybe_conn {
+                return Ok((conn, permit));
             }
-            Err(e) => {
-                self.active_backends.fetch_sub(1, Ordering::Relaxed);
-                Err(e)
+
+            let target_cfg = self.active_primary.load_full();
+            let backend_id = self.next_backend_id.fetch_add(1, Ordering::Relaxed);
+            let conn_res = self
+                .open_backend_connection(backend_id, &target_cfg, target_gen)
+                .await;
+
+            match conn_res {
+                Ok(mut conn) => {
+                    if let Some(ref ha) = self.ha {
+                        match conn.verify_writable_primary().await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                self.active_backends.fetch_sub(1, Ordering::Relaxed);
+                                drop(conn);
+                                drop(permit);
+                                ha.trigger_reactive_failover(FailoverReason::SqlState25006);
+                                if ha_deadline.map(|d| Instant::now() < d).unwrap_or(false) {
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                    continue;
+                                }
+                                return Err(anyhow::Error::new(HaWaitError::FailoverTimeout {
+                                    timeout_ms: ha.config().failover_hold_timeout_ms,
+                                }));
+                            }
+                            Err(e) => {
+                                self.active_backends.fetch_sub(1, Ordering::Relaxed);
+                                drop(conn);
+                                drop(permit);
+                                ha.trigger_reactive_failover(FailoverReason::TcpError);
+                                if ha_deadline.map(|d| Instant::now() < d).unwrap_or(false) {
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                    continue;
+                                }
+                                return Err(e);
+                            }
+                        }
+                    }
+                    if !conn.server_params.is_empty() {
+                        let mut tpl = self.server_params_template.write();
+                        for (k, v) in &conn.server_params {
+                            tpl.insert(k.clone(), v.clone());
+                        }
+                    }
+                    return Ok((conn, permit));
+                }
+                Err(e) => {
+                    self.active_backends.fetch_sub(1, Ordering::Relaxed);
+                    drop(permit);
+                    if let Some(ref ha) = self.ha {
+                        ha.trigger_reactive_failover(FailoverReason::TcpError);
+                        if ha_deadline.map(|d| Instant::now() < d).unwrap_or(false) {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            continue;
+                        }
+                    }
+                    return Err(e);
+                }
             }
         }
     }
 
-    /// Returns a backend connection to the idle queue if it is in `TxState::Idle`, or rolls it back
-    /// if it was left in an open/failed transaction.
+    /// Discards a broken or stale backend connection without returning it to `idle_backends`.
+    pub fn discard_backend(&self, conn: BackendConn, permit: tokio::sync::OwnedSemaphorePermit) {
+        drop(conn);
+        self.active_backends.fetch_sub(1, Ordering::Relaxed);
+        drop(permit);
+    }
+
+    /// Inspects a PostgreSQL `ErrorResponse` for primary-demotion SQLSTATEs (`25006` / `57P01`)
+    /// and triggers reactive HA failover immediately when detected. Returns `true` if the backend
+    /// connection should be discarded rather than recycled.
+    fn inspect_backend_error_for_ha(&self, err: &PgWireError) -> bool {
+        let reason = match err.code.as_str() {
+            "25006" => Some(FailoverReason::SqlState25006),
+            "57P01" => Some(FailoverReason::SqlState57P01),
+            _ => None,
+        };
+        if let Some(r) = reason {
+            if let Some(ref ha) = self.ha {
+                ha.trigger_reactive_failover(r);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Returns a backend connection to the idle queue if it is in `TxState::Idle` and matches
+    /// the current HA upstream generation, or rolls it back / discards it otherwise.
     pub async fn checkin_backend(
         &self,
         mut conn: BackendConn,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) {
+        if let Some(ref ha) = self.ha {
+            if conn.upstream_generation < ha.current_generation()
+                || !matches!(ha.current_state(), HaState::Healthy { .. })
+            {
+                self.discard_backend(conn, permit);
+                return;
+            }
+        }
+
         if conn.tx_state != TxState::Idle {
             // Issue automatic ROLLBACK to clean up open transaction state before recycling
             let rb = encode_simple_query_frame("ROLLBACK");
@@ -632,7 +924,14 @@ impl TransactionPool {
 
         if conn.tx_state == TxState::Idle {
             let mut idle = self.idle_backends.lock().await;
-            idle.push_back(conn);
+            let still_current = self
+                .ha
+                .as_ref()
+                .map(|h| conn.upstream_generation >= h.current_generation())
+                .unwrap_or(true);
+            if still_current {
+                idle.push_back(conn);
+            }
         }
         self.active_backends.fetch_sub(1, Ordering::Relaxed);
         drop(permit);
@@ -668,16 +967,20 @@ impl TransactionPool {
         let frame_bytes = encode_simple_query_frame(&full_sql);
         let write_res = backend.stream.write_all(&frame_bytes).await;
         if let Err(e) = write_res {
-            self.active_backends.fetch_sub(1, Ordering::Relaxed);
-            drop(permit);
+            if let Some(ref ha) = self.ha {
+                ha.trigger_reactive_failover(FailoverReason::TcpError);
+            }
+            self.discard_backend(backend, permit);
             return Err(e.into());
         }
 
         let (frames, _state) = match backend.read_until_ready().await {
             Ok(res) => res,
             Err(e) => {
-                self.active_backends.fetch_sub(1, Ordering::Relaxed);
-                drop(permit);
+                if let Some(ref ha) = self.ha {
+                    ha.trigger_reactive_failover(FailoverReason::TcpError);
+                }
+                self.discard_backend(backend, permit);
                 return Err(e);
             }
         };
@@ -740,7 +1043,15 @@ impl TransactionPool {
             session_tags: local_tags,
         });
 
-        self.checkin_backend(backend, permit).await;
+        let should_discard = maybe_err
+            .as_ref()
+            .map(|e| self.inspect_backend_error_for_ha(e))
+            .unwrap_or(false);
+        if should_discard {
+            self.discard_backend(backend, permit);
+        } else {
+            self.checkin_backend(backend, permit).await;
+        }
 
         if let Some(err) = maybe_err {
             return Err(anyhow!("PostgreSQL error [{}]: {}", err.code, err.message));
@@ -1180,10 +1491,43 @@ impl TransactionPool {
 
                         // 3. Forward SimpleQuery to checked-out backend
                         if pinned_backend.is_none() {
-                            let (mut b, p) = self.checkout_backend().await?;
-                            b.sync_session_vars(&session_vars).await?;
-                            self.update_client_backend_state(client_id, Some(&b), b.tx_state);
-                            pinned_backend = Some((b, p));
+                            match self.checkout_backend().await {
+                                Ok((mut b, p)) => {
+                                    if let Err(e) = b.sync_session_vars(&session_vars).await {
+                                        if let Some(ref ha) = self.ha {
+                                            ha.trigger_reactive_failover(FailoverReason::TcpError);
+                                            self.discard_backend(b, p);
+                                            let mut err_resp = BytesMut::new();
+                                            err_resp.put_slice(&encode_error_response(
+                                                "ERROR",
+                                                "57P01",
+                                                &format!("SpectraPG HA: upstream session sync failed during failover: {}", e),
+                                            ));
+                                            err_resp.put_slice(&encode_ready_for_query(TxState::Idle));
+                                            client_stream.write_all(&err_resp).await?;
+                                            continue;
+                                        }
+                                        self.discard_backend(b, p);
+                                        return Err(e);
+                                    }
+                                    self.update_client_backend_state(client_id, Some(&b), b.tx_state);
+                                    pinned_backend = Some((b, p));
+                                }
+                                Err(e) => {
+                                    if e.downcast_ref::<HaWaitError>().is_some() {
+                                        let mut err_resp = BytesMut::new();
+                                        err_resp.put_slice(&encode_error_response(
+                                            "ERROR",
+                                            "57P03",
+                                            &e.to_string(),
+                                        ));
+                                        err_resp.put_slice(&encode_ready_for_query(TxState::Idle));
+                                        client_stream.write_all(&err_resp).await?;
+                                        continue;
+                                    }
+                                    return Err(e);
+                                }
+                            }
                         }
 
                         if matches!(cmd_class, Some(SessionCommand::Begin)) && current_tx_id.is_none()
@@ -1198,9 +1542,38 @@ impl TransactionPool {
                             .map(|inst| inst.elapsed().as_millis() as u64);
                         let start = Instant::now();
 
-                        let (backend, _) = pinned_backend.as_mut().unwrap();
-                        backend.stream.write_all(&frame.raw).await?;
-                        let (frames, tx_state) = backend.read_until_ready().await?;
+                        let io_res: Result<(Vec<WireFrame>, TxState)> = {
+                            let (backend, _) = pinned_backend.as_mut().unwrap();
+                            match backend.stream.write_all(&frame.raw).await {
+                                Ok(()) => backend.read_until_ready().await,
+                                Err(e) => Err(e.into()),
+                            }
+                        };
+                        let (frames, tx_state) = match io_res {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                if let Some((b, p)) = pinned_backend.take() {
+                                    self.discard_backend(b, p);
+                                }
+                                current_tx_id = None;
+                                last_ready_in_tx_instant = None;
+                                tx_local_tags.clear();
+                                self.update_client_backend_state(client_id, None, TxState::Idle);
+                                if let Some(ref ha) = self.ha {
+                                    ha.trigger_reactive_failover(FailoverReason::TcpError);
+                                    let mut err_resp = BytesMut::new();
+                                    err_resp.put_slice(&encode_error_response(
+                                        "ERROR",
+                                        "57P01",
+                                        &format!("SpectraPG HA: upstream primary connection lost: {}", e),
+                                    ));
+                                    err_resp.put_slice(&encode_ready_for_query(TxState::Idle));
+                                    client_stream.write_all(&err_resp).await?;
+                                    continue;
+                                }
+                                return Err(e);
+                            }
+                        };
                         let duration_us = start.elapsed().as_micros() as u64;
 
                         // Forward all backend frames to client & tap for observability
@@ -1239,6 +1612,10 @@ impl TransactionPool {
                         }
 
                         let wire_bytes = out_bytes.len();
+                        let discard_for_ha = maybe_error
+                            .as_ref()
+                            .map(|e| self.inspect_backend_error_for_ha(e))
+                            .unwrap_or(false);
                         client_stream.write_all(&out_bytes).await?;
 
                         self.total_queries.fetch_add(1, Ordering::Relaxed);
@@ -1272,11 +1649,18 @@ impl TransactionPool {
                             session_tags: combined_tags,
                         });
 
-                        if tx_state == TxState::Idle {
+                        if tx_state == TxState::Idle || discard_for_ha {
                             tx_local_tags.clear();
                         }
 
-                        if tx_state == TxState::Idle
+                        if discard_for_ha {
+                            current_tx_id = None;
+                            last_ready_in_tx_instant = None;
+                            self.update_client_backend_state(client_id, None, TxState::Idle);
+                            if let Some((b, p)) = pinned_backend.take() {
+                                self.discard_backend(b, p);
+                            }
+                        } else if tx_state == TxState::Idle
                             && self.config.pool_mode == PoolMode::Transaction
                         {
                             current_tx_id = None;
@@ -1339,10 +1723,26 @@ impl TransactionPool {
 
                         // Ensure backend is checked out for this extended protocol pipeline
                         if pinned_backend.is_none() {
-                            let (mut b, p) = self.checkout_backend().await?;
-                            b.sync_session_vars(&session_vars).await?;
-                            self.update_client_backend_state(client_id, Some(&b), b.tx_state);
-                            pinned_backend = Some((b, p));
+                            match self.checkout_backend().await {
+                                Ok((mut b, p)) => {
+                                    b.sync_session_vars(&session_vars).await?;
+                                    self.update_client_backend_state(client_id, Some(&b), b.tx_state);
+                                    pinned_backend = Some((b, p));
+                                }
+                                Err(e) => {
+                                    if e.downcast_ref::<HaWaitError>().is_some() {
+                                        let mut err_resp = BytesMut::new();
+                                        err_resp.put_slice(&encode_error_response(
+                                            "ERROR",
+                                            "57P03",
+                                            &e.to_string(),
+                                        ));
+                                        client_stream.write_all(&err_resp).await?;
+                                        continue;
+                                    }
+                                    return Err(e);
+                                }
+                            }
                         }
                         let (backend, _) = pinned_backend.as_mut().unwrap();
 
@@ -1407,10 +1807,26 @@ impl TransactionPool {
                         ..
                     } => {
                         if pinned_backend.is_none() {
-                            let (mut b, p) = self.checkout_backend().await?;
-                            b.sync_session_vars(&session_vars).await?;
-                            self.update_client_backend_state(client_id, Some(&b), b.tx_state);
-                            pinned_backend = Some((b, p));
+                            match self.checkout_backend().await {
+                                Ok((mut b, p)) => {
+                                    b.sync_session_vars(&session_vars).await?;
+                                    self.update_client_backend_state(client_id, Some(&b), b.tx_state);
+                                    pinned_backend = Some((b, p));
+                                }
+                                Err(e) => {
+                                    if e.downcast_ref::<HaWaitError>().is_some() {
+                                        let mut err_resp = BytesMut::new();
+                                        err_resp.put_slice(&encode_error_response(
+                                            "ERROR",
+                                            "57P03",
+                                            &e.to_string(),
+                                        ));
+                                        client_stream.write_all(&err_resp).await?;
+                                        continue;
+                                    }
+                                    return Err(e);
+                                }
+                            }
                         }
                         let (backend, _) = pinned_backend.as_mut().unwrap();
 
@@ -1492,10 +1908,32 @@ impl TransactionPool {
                         }
 
                         if pinned_backend.is_none() {
-                            let (mut b, p) = self.checkout_backend().await?;
-                            b.sync_session_vars(&session_vars).await?;
-                            self.update_client_backend_state(client_id, Some(&b), b.tx_state);
-                            pinned_backend = Some((b, p));
+                            match self.checkout_backend().await {
+                                Ok((mut b, p)) => {
+                                    b.sync_session_vars(&session_vars).await?;
+                                    self.update_client_backend_state(client_id, Some(&b), b.tx_state);
+                                    pinned_backend = Some((b, p));
+                                }
+                                Err(e) => {
+                                    if e.downcast_ref::<HaWaitError>().is_some() {
+                                        pending_backend_bytes.clear();
+                                        injected_parse_completes = 0;
+                                        injected_close_completes = 0;
+                                        pending_describe_stmt = None;
+                                        pending_tap_meta = None;
+                                        let mut err_resp = BytesMut::new();
+                                        err_resp.put_slice(&encode_error_response(
+                                            "ERROR",
+                                            "57P03",
+                                            &e.to_string(),
+                                        ));
+                                        err_resp.put_slice(&encode_ready_for_query(TxState::Idle));
+                                        client_stream.write_all(&err_resp).await?;
+                                        continue;
+                                    }
+                                    return Err(e);
+                                }
+                            }
                         }
 
                         pending_backend_bytes.put_slice(&encode_sync_frame());
@@ -1504,11 +1942,44 @@ impl TransactionPool {
                             .map(|inst| inst.elapsed().as_millis() as u64);
                         let start = Instant::now();
 
-                        let (backend, _) = pinned_backend.as_mut().unwrap();
-                        backend.stream.write_all(&pending_backend_bytes).await?;
-                        pending_backend_bytes.clear();
-
-                        let (frames, tx_state) = backend.read_until_ready().await?;
+                        let io_res: Result<(Vec<WireFrame>, TxState)> = {
+                            let (backend, _) = pinned_backend.as_mut().unwrap();
+                            let w = backend.stream.write_all(&pending_backend_bytes).await;
+                            pending_backend_bytes.clear();
+                            match w {
+                                Ok(()) => backend.read_until_ready().await,
+                                Err(e) => Err(e.into()),
+                            }
+                        };
+                        let (frames, tx_state) = match io_res {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                injected_parse_completes = 0;
+                                injected_close_completes = 0;
+                                pending_describe_stmt = None;
+                                pending_tap_meta = None;
+                                if let Some((b, p)) = pinned_backend.take() {
+                                    self.discard_backend(b, p);
+                                }
+                                current_tx_id = None;
+                                last_ready_in_tx_instant = None;
+                                tx_local_tags.clear();
+                                self.update_client_backend_state(client_id, None, TxState::Idle);
+                                if let Some(ref ha) = self.ha {
+                                    ha.trigger_reactive_failover(FailoverReason::TcpError);
+                                    let mut err_resp = BytesMut::new();
+                                    err_resp.put_slice(&encode_error_response(
+                                        "ERROR",
+                                        "57P01",
+                                        &format!("SpectraPG HA: upstream primary connection lost: {}", e),
+                                    ));
+                                    err_resp.put_slice(&encode_ready_for_query(TxState::Idle));
+                                    client_stream.write_all(&err_resp).await?;
+                                    continue;
+                                }
+                                return Err(e);
+                            }
+                        };
                         let duration_us = start.elapsed().as_micros() as u64;
 
                         let mut out_bytes = BytesMut::new();
@@ -1586,6 +2057,10 @@ impl TransactionPool {
                         }
 
                         let wire_bytes = out_bytes.len();
+                        let discard_for_ha = maybe_error
+                            .as_ref()
+                            .map(|e| self.inspect_backend_error_for_ha(e))
+                            .unwrap_or(false);
                         client_stream.write_all(&out_bytes).await?;
 
                         if let Some((def, param_formats, raw_params, cache_hit)) =
@@ -1646,11 +2121,18 @@ impl TransactionPool {
                             });
                         }
 
-                        if tx_state == TxState::Idle {
+                        if tx_state == TxState::Idle || discard_for_ha {
                             tx_local_tags.clear();
                         }
 
-                        if tx_state == TxState::Idle
+                        if discard_for_ha {
+                            current_tx_id = None;
+                            last_ready_in_tx_instant = None;
+                            self.update_client_backend_state(client_id, None, TxState::Idle);
+                            if let Some((b, p)) = pinned_backend.take() {
+                                self.discard_backend(b, p);
+                            }
+                        } else if tx_state == TxState::Idle
                             && self.config.pool_mode == PoolMode::Transaction
                         {
                             current_tx_id = None;
@@ -1703,14 +2185,15 @@ impl TransactionPool {
 
         if let Some(client_info) = matched {
             if let Some((backend_pid, backend_secret)) = client_info.active_backend_key {
+                let target_addr = self.active_upstream_addr();
                 log::info!(
                     "Routing CancelRequest for client #{} (app={}) -> backend pid={} at {}",
                     client_info.client_id,
                     client_info.application_name,
                     backend_pid,
-                    self.config.upstream_addr
+                    target_addr
                 );
-                if let Ok(mut s) = TcpStream::connect(&self.config.upstream_addr).await {
+                if let Ok(mut s) = TcpStream::connect(&target_addr).await {
                     let pkt = StartupPacket::encode_cancel_request(backend_pid, backend_secret);
                     let _ = s.write_all(&pkt).await;
                 }
@@ -1720,8 +2203,46 @@ impl TransactionPool {
         false
     }
 
+    /// Formats rows for `SHOW HA`: `(database, node, role, state, lag_bytes, rtt_ms, generation)`.
+    pub fn ha_show_rows(&self, db_alias: &str) -> Vec<Vec<String>> {
+        if let Some(ref ha) = self.ha {
+            let snap = ha.topology_snapshot();
+            let state_str = snap.ha_state.as_str().to_string();
+            let gen_str = snap.upstream_generation.to_string();
+            snap.nodes
+                .into_iter()
+                .map(|n| {
+                    vec![
+                        db_alias.to_string(),
+                        n.node,
+                        n.role.label().to_string(),
+                        state_str.clone(),
+                        n.role
+                            .lag_bytes()
+                            .map(|l| l.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        n.rtt_ms
+                            .map(|r| r.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        gen_str.clone(),
+                    ]
+                })
+                .collect()
+        } else {
+            vec![vec![
+                db_alias.to_string(),
+                self.active_upstream_addr(),
+                "primary".to_string(),
+                "disabled".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+                "0".to_string(),
+            ]]
+        }
+    }
+
     /// Executes `PgBouncer`-compatible Admin Console commands (`SHOW POOLS`, `SHOW STATS`, `SHOW CLIENTS`,
-    /// `SHOW SERVERS`, `SHOW VERSION`, `PAUSE`, `RESUME`, `RELOAD`).
+    /// `SHOW SERVERS`, `SHOW VERSION`, `SHOW DATABASES`, `SHOW HA`, `PAUSE`, `RESUME`, `RELOAD`).
     pub fn execute_admin_command(&self, cmd: &str) -> Bytes {
         let snap = self.metrics_snapshot();
         match cmd {
@@ -1794,7 +2315,7 @@ impl TransactionPool {
                 &["database", "upstream_addr", "sv_active", "sv_idle", "max_pool_size"],
                 &[vec![
                     snap.database,
-                    self.config.upstream_addr.clone(),
+                    self.active_upstream_addr(),
                     snap.active_backends.to_string(),
                     snap.idle_backends.to_string(),
                     snap.max_pool_size.to_string(),
@@ -1808,24 +2329,53 @@ impl TransactionPool {
                 "SHOW",
                 TxState::Idle,
             ),
-            "SHOW DATABASES" => encode_text_result_set(
-                &[
-                    "name",
-                    "host",
-                    "pool_size",
-                    "current_connections",
-                    "paused",
-                ],
-                &[vec![
-                    snap.database,
-                    self.config.upstream_addr.clone(),
-                    snap.max_pool_size.to_string(),
-                    (snap.active_backends + snap.idle_backends).to_string(),
-                    if snap.paused { "1" } else { "0" }.to_string(),
-                ]],
-                "SHOW",
-                TxState::Idle,
-            ),
+            "SHOW DATABASES" => {
+                let ha_state_str = self
+                    .ha
+                    .as_ref()
+                    .map(|h| h.current_state().as_str().to_string())
+                    .unwrap_or_else(|| "disabled".to_string());
+                let active_up = self.active_upstream_addr();
+                encode_text_result_set(
+                    &[
+                        "name",
+                        "host",
+                        "pool_size",
+                        "current_connections",
+                        "paused",
+                        "ha_state",
+                        "active_upstream",
+                    ],
+                    &[vec![
+                        snap.database,
+                        active_up.clone(),
+                        snap.max_pool_size.to_string(),
+                        (snap.active_backends + snap.idle_backends).to_string(),
+                        if snap.paused { "1" } else { "0" }.to_string(),
+                        ha_state_str,
+                        active_up,
+                    ]],
+                    "SHOW",
+                    TxState::Idle,
+                )
+            }
+            "SHOW HA" => {
+                let rows = self.ha_show_rows(&snap.database);
+                encode_text_result_set(
+                    &[
+                        "database",
+                        "node",
+                        "role",
+                        "state",
+                        "lag_bytes",
+                        "rtt_ms",
+                        "generation",
+                    ],
+                    &rows,
+                    "SHOW",
+                    TxState::Idle,
+                )
+            }
             "SHOW CONFIG" => encode_text_result_set(
                 &["key", "value", "changeable"],
                 &[
@@ -1964,6 +2514,41 @@ impl PoolRouter {
 
     pub fn database_names(&self) -> Vec<String> {
         self.pools.read().keys().cloned().collect()
+    }
+
+    pub fn has_any_ha_enabled(&self) -> bool {
+        self.pools
+            .read()
+            .values()
+            .any(|p| p.ha_coordinator().is_some())
+    }
+
+    pub fn render_ha_prometheus_metrics(&self) -> String {
+        let guard = self.pools.read();
+        let coords: Vec<Arc<HaCoordinator>> = guard
+            .values()
+            .filter_map(|p| p.ha_coordinator())
+            .collect();
+        if coords.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        out.push_str("# HELP spectrapg_ha_state Current HA state (0=healthy, 1=switching, 2=degraded)\n");
+        out.push_str("# TYPE spectrapg_ha_state gauge\n");
+        out.push_str("# HELP spectrapg_ha_switchovers_total Total HA primary switchovers by trigger reason\n");
+        out.push_str("# TYPE spectrapg_ha_switchovers_total counter\n");
+        out.push_str("# HELP spectrapg_ha_switchover_duration_seconds Duration of the last completed HA switchover in seconds\n");
+        out.push_str("# TYPE spectrapg_ha_switchover_duration_seconds gauge\n");
+        out.push_str("# HELP spectrapg_ha_held_transactions Current number of client transactions held during HA switchover\n");
+        out.push_str("# TYPE spectrapg_ha_held_transactions gauge\n");
+        out.push_str("# HELP spectrapg_ha_node_up Whether a candidate HA node is reachable (1=up, 0=down)\n");
+        out.push_str("# TYPE spectrapg_ha_node_up gauge\n");
+        out.push_str("# HELP spectrapg_ha_replica_lag_bytes Observed WAL replication lag in bytes for replica nodes\n");
+        out.push_str("# TYPE spectrapg_ha_replica_lag_bytes gauge\n");
+        for c in coords {
+            out.push_str(&c.render_prometheus_metrics());
+        }
+        out
     }
 
     pub fn metrics_snapshot(&self) -> PoolRouterMetricsSnapshot {
@@ -2269,7 +2854,7 @@ impl PoolRouter {
                         let p = pool.metrics_snapshot();
                         vec![
                             alias.clone(),
-                            pool.config.upstream_addr.clone(),
+                            pool.active_upstream_addr(),
                             p.active_backends.to_string(),
                             p.idle_backends.to_string(),
                             p.max_pool_size.to_string(),
@@ -2289,17 +2874,53 @@ impl PoolRouter {
                     .iter()
                     .map(|(alias, pool)| {
                         let p = pool.metrics_snapshot();
+                        let ha_state_str = pool
+                            .ha_coordinator()
+                            .map(|h| h.current_state().as_str().to_string())
+                            .unwrap_or_else(|| "disabled".to_string());
+                        let active_up = pool.active_upstream_addr();
                         vec![
                             alias.clone(),
-                            pool.config.upstream_addr.clone(),
+                            active_up.clone(),
                             p.max_pool_size.to_string(),
                             (p.active_backends + p.idle_backends).to_string(),
                             if p.paused { "1" } else { "0" }.to_string(),
+                            ha_state_str,
+                            active_up,
                         ]
                     })
                     .collect();
                 encode_text_result_set(
-                    &["name", "host", "pool_size", "current_connections", "paused"],
+                    &[
+                        "name",
+                        "host",
+                        "pool_size",
+                        "current_connections",
+                        "paused",
+                        "ha_state",
+                        "active_upstream",
+                    ],
+                    &rows,
+                    "SHOW",
+                    TxState::Idle,
+                )
+            }
+            "SHOW HA" => {
+                let guard = self.pools.read();
+                let mut rows = Vec::new();
+                for (alias, pool) in guard.iter() {
+                    rows.extend(pool.ha_show_rows(alias));
+                }
+                encode_text_result_set(
+                    &[
+                        "database",
+                        "node",
+                        "role",
+                        "state",
+                        "lag_bytes",
+                        "rtt_ms",
+                        "generation",
+                    ],
                     &rows,
                     "SHOW",
                     TxState::Idle,

@@ -8,6 +8,7 @@ use http_body_util::{BodyExt, Full};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use spectrapg_catalog::{CatalogCache, CatalogRegistry};
+use spectrapg_ha::{HaConfig, HaMode};
 use spectrapg_observe::{
     LogSinkFilter, LogSinkMode, ObservabilityEngine, ObserveConfig, ObserveRegistry,
     ParamCaptureMode, PoolPrometheusStat, QueryCaptureMode, QueryFilter,
@@ -49,6 +50,8 @@ pub struct UpstreamSection {
     pub min_idle: usize,
     pub connect_timeout_ms: u64,
     pub idle_timeout_secs: u64,
+    #[serde(default)]
+    pub ha: Option<HaConfig>,
 }
 
 impl Default for UpstreamSection {
@@ -59,6 +62,7 @@ impl Default for UpstreamSection {
             min_idle: 2,
             connect_timeout_ms: 5000,
             idle_timeout_secs: 300,
+            ha: None,
         }
     }
 }
@@ -88,6 +92,7 @@ impl Default for PoolSection {
 /// configured explicitly by name.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DatabaseUpstreamSection {
+    #[serde(default)]
     pub url: String,
     pub pool_size: Option<usize>,
     pub min_idle: Option<usize>,
@@ -102,6 +107,8 @@ pub struct DatabaseUpstreamSection {
     pub jwt_secret: Option<String>,
     pub max_rows: Option<usize>,
     pub enable_rest: Option<bool>,
+    #[serde(default)]
+    pub ha: Option<HaConfig>,
 }
 
 /// Fully resolved, isolated configuration for a single configured database.
@@ -109,9 +116,11 @@ pub struct DatabaseUpstreamSection {
 pub struct ResolvedDatabaseConfig {
     pub name: String,
     pub url: String,
+    pub min_idle: usize,
     pub pool_config: PoolConfig,
     pub rest_config: RestConfig,
     pub enable_rest: bool,
+    pub ha_config: Option<HaConfig>,
 }
 
 fn default_true() -> bool {
@@ -395,12 +404,28 @@ impl SpectraPgConfig {
             }
         }
 
-        // Per-database 12-factor env vars: `SPECTRA_PG__DATABASES__<NAME>__<FIELD>`
+        // Per-database & upstream HA 12-factor env vars:
+        // `SPECTRA_PG__UPSTREAM__HA__<FIELD>` and `SPECTRA_PG__DATABASES__<NAME>__HA__<FIELD>`
         for (k, v) in env_vars {
             if v.is_empty() {
                 continue;
             }
+            if let Some(ha_field) = k.strip_prefix("SPECTRA_PG__UPSTREAM__HA__") {
+                let ha = cfg.upstream.ha.get_or_insert_with(HaConfig::default);
+                apply_ha_env_field(ha, ha_field, v);
+                continue;
+            }
             if let Some(rest) = k.strip_prefix("SPECTRA_PG__DATABASES__") {
+                if let Some((raw_name, ha_field)) = rest.split_once("__HA__") {
+                    let db_name = raw_name.to_ascii_lowercase();
+                    if db_name.is_empty() {
+                        continue;
+                    }
+                    let entry = cfg.databases.entry(db_name).or_default();
+                    let ha = entry.ha.get_or_insert_with(HaConfig::default);
+                    apply_ha_env_field(ha, ha_field, v);
+                    continue;
+                }
                 if let Some((raw_name, field)) = rest.rsplit_once("__") {
                     let db_name = raw_name.to_ascii_lowercase();
                     if db_name.is_empty() {
@@ -508,18 +533,37 @@ impl SpectraPgConfig {
                     trimmed
                 ))));
             }
-            if sec.url.trim().is_empty() {
+            let ha_enabled = sec.ha.as_ref().map(|h| h.is_enabled()).unwrap_or(false);
+            if let Some(ref ha) = sec.ha {
+                ha.validate(trimmed)?;
+            }
+            if sec.url.trim().is_empty() && !ha_enabled {
                 return Err(anyhow!(error_codes::PG_CFG_0002.format_cli(format!(
                     "Configured database '{}' is missing an upstream URL",
                     trimmed
                 ))));
             }
         }
+        if let Some(ref ha) = self.upstream.ha {
+            ha.validate("upstream")?;
+        }
         Ok(())
     }
 
     pub fn build_pool_config(&self) -> Result<PoolConfig> {
-        let mut pcfg = PoolConfig::from_postgres_url(&self.upstream.url, self.upstream.pool_size)
+        let effective_url = if let Some(ref ha) = self.upstream.ha {
+            if ha.is_enabled() {
+                ha.upstreams
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or(self.upstream.url.as_str())
+            } else {
+                self.upstream.url.as_str()
+            }
+        } else {
+            self.upstream.url.as_str()
+        };
+        let mut pcfg = PoolConfig::from_postgres_url(effective_url, self.upstream.pool_size)
             .with_context(|| {
                 error_codes::PG_CFG_0002.format_cli("Invalid upstream PostgreSQL URL")
             })?;
@@ -559,19 +603,35 @@ impl SpectraPgConfig {
                     name
                 ))));
             }
+            let effective_ha = self.upstream.ha.clone().filter(|h| h.is_enabled());
+            let effective_url = effective_ha
+                .as_ref()
+                .and_then(|h| h.upstreams.first().cloned())
+                .unwrap_or_else(|| self.upstream.url.clone());
             return Ok(vec![ResolvedDatabaseConfig {
                 name,
-                url: self.upstream.url.clone(),
+                url: effective_url,
+                min_idle: self.upstream.min_idle,
                 pool_config: pcfg,
                 rest_config: self.rest.clone(),
                 enable_rest: self.server.enable_rest,
+                ha_config: effective_ha,
             }]);
         }
 
         let mut resolved = Vec::with_capacity(self.databases.len());
         for (name, db_sec) in &self.databases {
+            let effective_ha = db_sec.ha.clone().filter(|h| h.is_enabled());
+            let effective_url = if !db_sec.url.trim().is_empty() {
+                db_sec.url.clone()
+            } else {
+                effective_ha
+                    .as_ref()
+                    .and_then(|h| h.upstreams.first().cloned())
+                    .unwrap_or_default()
+            };
             let pool_size = db_sec.pool_size.unwrap_or(self.upstream.pool_size);
-            let mut pcfg = PoolConfig::from_postgres_url(&db_sec.url, pool_size)
+            let mut pcfg = PoolConfig::from_postgres_url(&effective_url, pool_size)
                 .with_context(|| format!("Invalid upstream URL for database '{}'", name))?;
             let mode_str = db_sec.pool_mode.as_deref().unwrap_or(&self.pool.mode);
             pcfg.pool_mode = if mode_str.eq_ignore_ascii_case("session") {
@@ -603,13 +663,84 @@ impl SpectraPgConfig {
 
             resolved.push(ResolvedDatabaseConfig {
                 name: name.clone(),
-                url: db_sec.url.clone(),
+                url: effective_url,
+                min_idle: db_sec.min_idle.unwrap_or(self.upstream.min_idle),
                 pool_config: pcfg,
                 rest_config,
                 enable_rest,
+                ha_config: effective_ha,
             });
         }
         Ok(resolved)
+    }
+}
+
+fn apply_ha_env_field(ha: &mut HaConfig, field: &str, v: &str) {
+    match field.to_ascii_uppercase().as_str() {
+        "MODE" => {
+            if let Some(m) = HaMode::from_str_lossy(v) {
+                ha.mode = m;
+            }
+        }
+        "UPSTREAMS" => {
+            ha.upstreams = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        "PATRONI_ENDPOINTS" | "HTTP_ENDPOINTS" => {
+            ha.patroni_endpoints = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        "PATRONI_AUTH_HEADER" | "HTTP_AUTH_HEADER" => {
+            ha.patroni_auth_header = v.to_string();
+        }
+        "HTTP_PRIMARY_PATH" => {
+            ha.http_primary_path = v.to_string();
+        }
+        "HTTP_REPLICA_PATH" => {
+            ha.http_replica_path = v.to_string();
+        }
+        "HTTP_REPLICA_LAG_QUERY_PARAM" => {
+            ha.http_replica_lag_query_param = if v.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(v.to_string())
+            };
+        }
+        "PROBE_INTERVAL_MS" => {
+            if let Ok(n) = v.parse::<u64>() {
+                ha.probe_interval_ms = n;
+            }
+        }
+        "PROBE_TIMEOUT_MS" => {
+            if let Ok(n) = v.parse::<u64>() {
+                ha.probe_timeout_ms = n;
+            }
+        }
+        "FAILOVER_HOLD_TIMEOUT_MS" => {
+            if let Ok(n) = v.parse::<u64>() {
+                ha.failover_hold_timeout_ms = n;
+            }
+        }
+        "UNHEALTHY_THRESHOLD" => {
+            if let Ok(n) = v.parse::<u32>() {
+                ha.unhealthy_threshold = n;
+            }
+        }
+        "READ_REPLICA_ROUTING" => {
+            ha.read_replica_routing = v.eq_ignore_ascii_case("true") || v == "1";
+        }
+        "MAX_REPLICA_LAG_BYTES" => {
+            if let Ok(n) = v.parse::<u64>() {
+                ha.max_replica_lag_bytes = n;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -887,7 +1018,7 @@ fn parse_query_filter(query: Option<&str>) -> QueryFilter {
 }
 
 /// Returns the advertised SpectraConsole capability list for this SpectraPG instance.
-fn spectrapg_capabilities(admin_cfg: &AdminSection) -> Vec<&'static str> {
+fn spectrapg_capabilities(admin_cfg: &AdminSection, ha_enabled: bool) -> Vec<&'static str> {
     let mut caps = vec![
         "pools",
         "diagnostics",
@@ -901,6 +1032,9 @@ fn spectrapg_capabilities(admin_cfg: &AdminSection) -> Vec<&'static str> {
     ];
     if admin_cfg.enable_sql_runner {
         caps.push("sql_runner");
+    }
+    if ha_enabled {
+        caps.push("ha");
     }
     caps
 }
@@ -1063,11 +1197,15 @@ pub async fn handle_admin_request_with_config(
 
         (Method::GET, "/api/v1/status") | (Method::GET, "/admin/api/v1/status") => {
             let snap = pool.metrics_snapshot();
+            let ha_enabled = pool.ha_coordinator().is_some();
             let body = serde_json::to_vec(&json!({
                 "service": "spectrapg",
                 "version": env!("CARGO_PKG_VERSION"),
+                "node_kind": "storage_gateway",
+                "observability_role": "trace_correlator",
                 "api_prefix": "/api/v1",
-                "capabilities": spectrapg_capabilities(&admin_cfg),
+                "capabilities": spectrapg_capabilities(&admin_cfg, ha_enabled),
+                "ha_enabled": ha_enabled,
                 "enable_ui": admin_cfg.enable_ui,
                 "enable_sql_runner": admin_cfg.enable_sql_runner,
                 "allow_write_queries": admin_cfg.allow_write_queries,
@@ -1082,8 +1220,57 @@ pub async fn handle_admin_request_with_config(
 
         (Method::GET, "/metrics") => {
             let snap = pool.metrics_snapshot();
-            let prom = observe.render_prometheus_metrics(snap.active_backends, snap.idle_backends);
+            let mut prom =
+                observe.render_prometheus_metrics(snap.active_backends, snap.idle_backends);
+            if let Some(ha) = pool.ha_coordinator() {
+                prom.push_str("# HELP spectrapg_ha_state Current HA state (0=healthy, 1=switching, 2=degraded)\n");
+                prom.push_str("# TYPE spectrapg_ha_state gauge\n");
+                prom.push_str("# HELP spectrapg_ha_switchovers_total Total HA primary switchovers by trigger reason\n");
+                prom.push_str("# TYPE spectrapg_ha_switchovers_total counter\n");
+                prom.push_str("# HELP spectrapg_ha_switchover_duration_seconds Duration of the last completed HA switchover in seconds\n");
+                prom.push_str("# TYPE spectrapg_ha_switchover_duration_seconds gauge\n");
+                prom.push_str("# HELP spectrapg_ha_held_transactions Current number of client transactions held during HA switchover\n");
+                prom.push_str("# TYPE spectrapg_ha_held_transactions gauge\n");
+                prom.push_str("# HELP spectrapg_ha_node_up Whether a candidate HA node is reachable (1=up, 0=down)\n");
+                prom.push_str("# TYPE spectrapg_ha_node_up gauge\n");
+                prom.push_str("# HELP spectrapg_ha_replica_lag_bytes Observed WAL replication lag in bytes for replica nodes\n");
+                prom.push_str("# TYPE spectrapg_ha_replica_lag_bytes gauge\n");
+                prom.push_str(&ha.render_prometheus_metrics());
+            }
             Ok(text_resp(StatusCode::OK, "text/plain; version=0.0.4", prom))
+        }
+
+        (Method::GET, "/api/v1/ha") => {
+            if let Some(ha) = pool.ha_coordinator() {
+                let body = serde_json::to_vec(&ha.topology_snapshot()).unwrap_or_default();
+                Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+            } else {
+                let snap = pool.metrics_snapshot();
+                let body = serde_json::to_vec(&json!({
+                    "database": snap.database,
+                    "mode": "disabled",
+                    "ha_enabled": false,
+                    "active_primary": pool.active_upstream_addr(),
+                    "nodes": []
+                }))
+                .unwrap_or_default();
+                Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+            }
+        }
+
+        (Method::POST, "/api/v1/ha/reprobe") => {
+            if let Some(ha) = pool.ha_coordinator() {
+                let snap = ha.trigger_immediate_probe().await;
+                let body = serde_json::to_vec(&snap).unwrap_or_default();
+                Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+            } else {
+                Ok(json_resp_cors(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({ "error": "HA is not enabled for this database" }))
+                        .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ))
+            }
         }
 
         (Method::GET, "/api/v1/pools") => {
@@ -1730,11 +1917,15 @@ pub async fn handle_admin_request_routed_with_config(
 
         (Method::GET, "/api/v1/status") | (Method::GET, "/admin/api/v1/status") => {
             let dbs = router.database_names();
+            let ha_enabled = router.has_any_ha_enabled();
             let body = serde_json::to_vec(&json!({
                 "service": "spectrapg",
                 "version": env!("CARGO_PKG_VERSION"),
+                "node_kind": "storage_gateway",
+                "observability_role": "trace_correlator",
                 "api_prefix": "/api/v1",
-                "capabilities": spectrapg_capabilities(&admin_cfg),
+                "capabilities": spectrapg_capabilities(&admin_cfg, ha_enabled),
+                "ha_enabled": ha_enabled,
                 "enable_ui": admin_cfg.enable_ui,
                 "enable_sql_runner": admin_cfg.enable_sql_runner,
                 "allow_write_queries": admin_cfg.allow_write_queries,
@@ -1760,8 +1951,77 @@ pub async fn handle_admin_request_routed_with_config(
                     waiting_clients: p.waiting_clients,
                 })
                 .collect();
-            let prom = observe_registry.render_prometheus_metrics_multi(&pool_stats);
+            let mut prom = observe_registry.render_prometheus_metrics_multi(&pool_stats);
+            prom.push_str(&router.render_ha_prometheus_metrics());
             Ok(text_resp(StatusCode::OK, "text/plain; version=0.0.4", prom))
+        }
+
+        (Method::GET, "/api/v1/ha") => {
+            let Some(db_name) = query_db else {
+                return Ok(diagnostic_resp_cors(
+                    error_codes::PG_CFG_0004
+                        .envelope("Explicit ?db=<name> query parameter is required"),
+                    cors_origin.as_deref(),
+                ));
+            };
+            let Some(pool) = router.get_pool(&db_name) else {
+                return Ok(json_resp_cors(
+                    StatusCode::NOT_FOUND,
+                    serde_json::to_vec(&json!({
+                        "error": format!("Database '{}' is not configured", db_name)
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ));
+            };
+            if let Some(ha) = pool.ha_coordinator() {
+                let body = serde_json::to_vec(&ha.topology_snapshot()).unwrap_or_default();
+                Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+            } else {
+                let body = serde_json::to_vec(&json!({
+                    "database": db_name,
+                    "mode": "disabled",
+                    "ha_enabled": false,
+                    "active_primary": pool.active_upstream_addr(),
+                    "nodes": []
+                }))
+                .unwrap_or_default();
+                Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+            }
+        }
+
+        (Method::POST, "/api/v1/ha/reprobe") => {
+            let Some(db_name) = query_db else {
+                return Ok(diagnostic_resp_cors(
+                    error_codes::PG_CFG_0004
+                        .envelope("Explicit ?db=<name> query parameter is required"),
+                    cors_origin.as_deref(),
+                ));
+            };
+            let Some(pool) = router.get_pool(&db_name) else {
+                return Ok(json_resp_cors(
+                    StatusCode::NOT_FOUND,
+                    serde_json::to_vec(&json!({
+                        "error": format!("Database '{}' is not configured", db_name)
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ));
+            };
+            if let Some(ha) = pool.ha_coordinator() {
+                let snap = ha.trigger_immediate_probe().await;
+                let body = serde_json::to_vec(&snap).unwrap_or_default();
+                Ok(json_resp_cors(StatusCode::OK, body, cors_origin.as_deref()))
+            } else {
+                Ok(json_resp_cors(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&json!({
+                        "error": format!("HA is not enabled for database '{}'", db_name)
+                    }))
+                    .unwrap_or_default(),
+                    cors_origin.as_deref(),
+                ))
+            }
         }
 
         (Method::GET, "/api/v1/pools") => {
@@ -2653,17 +2913,61 @@ url = "postgresql://postgres:postgres@127.0.0.1:5432/spectrapg"
     }
 
     #[test]
-    fn test_spectrapg_capabilities_reflects_sql_runner_flag() {
+    fn test_spectrapg_capabilities_reflects_sql_runner_and_ha_flags() {
         let mut admin = AdminSection::default();
         admin.enable_sql_runner = true;
-        let caps = spectrapg_capabilities(&admin);
+        let caps = spectrapg_capabilities(&admin, false);
         assert!(caps.contains(&"pools"));
         assert!(caps.contains(&"correlate"));
         assert!(caps.contains(&"sql_runner"));
+        assert!(!caps.contains(&"ha"));
+
+        let caps_ha = spectrapg_capabilities(&admin, true);
+        assert!(caps_ha.contains(&"ha"));
 
         admin.enable_sql_runner = false;
-        let caps_no_runner = spectrapg_capabilities(&admin);
+        let caps_no_runner = spectrapg_capabilities(&admin, false);
         assert!(caps_no_runner.contains(&"pools"));
         assert!(!caps_no_runner.contains(&"sql_runner"));
+    }
+
+    #[test]
+    fn test_ha_config_12factor_env_and_validation() {
+        let env = vec![
+            ("SPECTRA_PG__DATABASES__APP__HA__MODE".to_string(), "patroni".to_string()),
+            (
+                "SPECTRA_PG__DATABASES__APP__HA__UPSTREAMS".to_string(),
+                "postgresql://app:pw1@db-1.internal:5432/app,postgresql://app:pw1@db-2.internal:5432/app".to_string(),
+            ),
+            (
+                "SPECTRA_PG__DATABASES__APP__HA__PATRONI_ENDPOINTS".to_string(),
+                "http://db-1.internal:8008,http://db-2.internal:8008".to_string(),
+            ),
+            (
+                "SPECTRA_PG__DATABASES__APP__HA__FAILOVER_HOLD_TIMEOUT_MS".to_string(),
+                "7500".to_string(),
+            ),
+        ];
+        let cfg = SpectraPgConfig::load_with_env(None, &[], &env).expect("valid HA env config");
+        let resolved = cfg.resolve_databases().expect("resolve HA databases");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].name, "app");
+        let ha = resolved[0].ha_config.as_ref().expect("HA enabled");
+        assert_eq!(ha.mode, HaMode::Patroni);
+        assert_eq!(ha.upstreams.len(), 2);
+        assert_eq!(ha.patroni_endpoints.len(), 2);
+        assert_eq!(ha.failover_hold_timeout_ms, 7500);
+
+        // Single-endpoint sql_probe via env (Aurora/RDS/Cloud SQL DNS-rebind)
+        let sql_env = vec![
+            ("SPECTRA_PG__DATABASES__CLOUD__HA__MODE".to_string(), "sql_probe".to_string()),
+            (
+                "SPECTRA_PG__DATABASES__CLOUD__HA__UPSTREAMS".to_string(),
+                "postgresql://app:pw@writer.cluster.internal:5432/cloud".to_string(),
+            ),
+        ];
+        let sql_cfg = SpectraPgConfig::load_with_env(None, &[], &sql_env).expect("valid sql_probe");
+        let sql_res = sql_cfg.resolve_databases().unwrap();
+        assert_eq!(sql_res[0].ha_config.as_ref().unwrap().mode, HaMode::SqlProbe);
     }
 }

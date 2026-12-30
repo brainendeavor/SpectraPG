@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use spectrapg_catalog::{CatalogCache, CatalogRegistry};
+use spectrapg_ha::{HaCoordinator, build_prober};
 use spectrapg_observe::{ObservabilityEngine, ObserveRegistry};
 use spectrapg_pool::{PoolRouter, TransactionPool};
 use spectrapg_rest::RestDatabaseTarget;
@@ -56,11 +57,24 @@ async fn main() -> Result<()> {
     let is_multi_db = resolved_dbs.len() > 1;
     for db in resolved_dbs {
         let catalog = CatalogCache::default();
-        catalog.spawn_schema_reload_watcher_named(
-            db.name.clone(),
-            db.url.clone(),
-            db.rest_config.db_schema.clone(),
-        );
+
+        let ha_coord = if let Some(ref ha_cfg) = db.ha_config {
+            let prober = build_prober(ha_cfg)?;
+            let coord = HaCoordinator::spawn(db.name.clone(), ha_cfg.clone(), prober);
+            catalog.spawn_schema_reload_watcher_ha(
+                db.name.clone(),
+                coord.subscribe_primary_url(),
+                db.rest_config.db_schema.clone(),
+            );
+            Some(coord)
+        } else {
+            catalog.spawn_schema_reload_watcher_named(
+                db.name.clone(),
+                db.url.clone(),
+                db.rest_config.db_schema.clone(),
+            );
+            None
+        };
 
         let observe = ObservabilityEngine::new_for_database(
             cfg.observability.clone(),
@@ -71,7 +85,10 @@ async fn main() -> Result<()> {
         .spawn_background_worker();
 
         let upstream_addr = db.pool_config.upstream_addr.clone();
-        let pool = TransactionPool::new(db.pool_config, observe.clone());
+        let mut pool = TransactionPool::new(db.pool_config, observe.clone());
+        if let Some(ref coord) = ha_coord {
+            pool = pool.with_ha_coordinator(coord.clone(), db.min_idle);
+        }
         let pool_arc = router.register_pool(db.name.clone(), pool);
 
         catalog_registry.insert(db.name.clone(), catalog.clone());
@@ -85,7 +102,16 @@ async fn main() -> Result<()> {
                 enabled: db.enable_rest,
             },
         );
-        summary_entries.push(format!("{}={}", db.name, upstream_addr));
+        if let Some(ref ha_cfg) = db.ha_config {
+            summary_entries.push(format!(
+                "{}=ha({}:{} nodes)",
+                db.name,
+                ha_cfg.mode.as_str(),
+                ha_cfg.upstreams.len()
+            ));
+        } else {
+            summary_entries.push(format!("{}={}", db.name, upstream_addr));
+        }
     }
 
     let wire_listener = TcpListener::bind(&cfg.server.listen_addr)

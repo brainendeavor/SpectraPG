@@ -362,6 +362,147 @@ impl CatalogCache {
         });
     }
 
+    /// Spawns a database-scoped `LISTEN/NOTIFY` schema reload watcher that subscribes to HA
+    /// primary URL updates via `upstream_rx` and immediately reconnects + re-introspects the
+    /// newly promoted Primary on switchover.
+    pub fn spawn_schema_reload_watcher_ha(
+        &self,
+        db_name: String,
+        mut upstream_rx: tokio::sync::watch::Receiver<String>,
+        default_schema: String,
+    ) {
+        let cache = self.clone();
+        tokio::spawn(async move {
+            let mut backoff_secs = 1u64;
+            loop {
+                let upstream_url = upstream_rx.borrow_and_update().clone();
+                if upstream_url.trim().is_empty() {
+                    if upstream_rx.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+
+                let (client, mut conn) =
+                    match tokio_postgres::connect(&upstream_url, tokio_postgres::NoTls).await {
+                        Ok(pair) => {
+                            backoff_secs = 1;
+                            pair
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "[db={}] HA Catalog LISTEN/NOTIFY connect failed ({}); retrying in {}s",
+                                db_name,
+                                e,
+                                backoff_secs
+                            );
+                            tokio::select! {
+                                res = upstream_rx.changed() => {
+                                    if res.is_err() {
+                                        return;
+                                    }
+                                    backoff_secs = 1;
+                                }
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {
+                                    backoff_secs = (backoff_secs * 2).min(15);
+                                }
+                            }
+                            continue;
+                        }
+                    };
+
+                let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let conn_handle = tokio::spawn(async move {
+                    use futures_util::future::poll_fn;
+                    while let Some(Ok(msg)) = poll_fn(|cx| conn.poll_message(cx)).await {
+                        if let tokio_postgres::AsyncMessage::Notification(n) = msg {
+                            let _ = notify_tx.send(n.channel().to_string());
+                        }
+                    }
+                });
+
+                if let Err(e) = cache.reload_from_postgres(&client, &default_schema).await {
+                    log::warn!(
+                        "[db={}] HA pg_catalog introspection warning: {}",
+                        db_name,
+                        e
+                    );
+                } else {
+                    log::info!(
+                        "[db={}] Loaded live pg_catalog schema snapshot for schema '{}' on active primary",
+                        db_name,
+                        default_schema
+                    );
+                }
+
+                if let Err(e) = client
+                    .batch_execute("LISTEN spectrapg_schema_reload; LISTEN pgrst;")
+                    .await
+                {
+                    log::warn!("[db={}] HA Catalog LISTEN setup failed: {}", db_name, e);
+                }
+
+                let mut switched_primary = false;
+                loop {
+                    tokio::select! {
+                        changed = upstream_rx.changed() => {
+                            if changed.is_err() {
+                                conn_handle.abort();
+                                return;
+                            }
+                            log::info!(
+                                "[db={}] HA primary changed — rebinding CatalogCache LISTEN/NOTIFY watcher immediately",
+                                db_name
+                            );
+                            switched_primary = true;
+                            break;
+                        }
+                        maybe_channel = notify_rx.recv() => {
+                            match maybe_channel {
+                                Some(channel) => {
+                                    if Self::is_reload_notification(&channel) {
+                                        log::info!(
+                                            "[db={}] Received NOTIFY on '{}' — hot-reloading pg_catalog snapshot",
+                                            db_name,
+                                            channel
+                                        );
+                                        if let Err(e) = cache.reload_from_postgres(&client, &default_schema).await {
+                                            log::warn!("[db={}] Hot-reload pg_catalog failed: {}", db_name, e);
+                                        }
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                }
+
+                conn_handle.abort();
+                if switched_primary {
+                    backoff_secs = 1;
+                    continue;
+                }
+
+                log::warn!(
+                    "[db={}] HA Catalog LISTEN/NOTIFY connection closed; reconnecting in {}s",
+                    db_name,
+                    backoff_secs
+                );
+                tokio::select! {
+                    res = upstream_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                        backoff_secs = 1;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {
+                        backoff_secs = (backoff_secs * 2).min(15);
+                    }
+                }
+            }
+        });
+    }
+
     /// Introspects a live PostgreSQL database via `tokio_postgres::Client` and atomically swaps
     /// the catalog snapshot.
     pub async fn reload_from_postgres(
